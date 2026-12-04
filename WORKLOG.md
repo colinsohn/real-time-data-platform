@@ -10,3 +10,12 @@
 
 - Implemented `FieldSpec`, `SchemaDefinition`, and `SchemaRegistry` (`src/rt_data_platform/contract.py`) enforcing `BACKWARD`, `FORWARD`, and `FULL` compatibility across schema versions (`1.0` and `1.1` with optional `region` attribute).
 - Enriched `DeadLetterRecord` with deterministic SHA-256 `quarantine_id`, `schema_version_attempted`, and `replay_eligible` classification, verified by 9/9 unit and integration tests (`tests/test_platform.py`).
+
+## December 4, 2026 — Days 3–7: Event-Time Watermarking, Two-Phase Batch Ledger, Windowed SQL Aggregations, Session Merging & BigQuery Partition Pruning
+
+- Implemented `PartitionWatermarkTracker` (`src/rt_data_platform/pipeline.py`) tracking per-partition event-time watermarks with bounded out-of-orderness tolerance and late-event side-output routing.
+- Implemented persistent two-phase `batch_commit_ledger` (`src/rt_data_platform/warehouse.py`) storing `(batch_id, partition_offsets_json, next_offsets_json, payload_sha256)` atomically inside the warehouse transaction with idempotent replay protection.
+- Implemented `compute_window_aggregations` (`src/rt_data_platform/warehouse.py`) for tumbling and overlapping sliding event-time windows (`60s`, `300s`, `3600s`) with strict conservation parity against `core_telemetry_events`.
+- Implemented `InactivitySessionWindowizer` (`src/rt_data_platform/pipeline.py`) for dynamic inactivity-gap session windows that merge previously split intervals when out-of-order bridge events arrive.
+- Implemented `BigQueryCompiler.compile_partition_pruned_merge` (`src/rt_data_platform/warehouse.py`) pushing explicit `target.event_date IN (...)` partition predicates into BigQuery `MERGE` statements.
+- Verified 14/14 unit and integration tests passing (`pytest -v`).

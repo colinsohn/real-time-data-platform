@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Sequence
@@ -27,6 +30,19 @@ class BatchLoadResult:
     new_unique_events_inserted: int
     duplicates_dropped: int
     next_offsets: Dict[int, int]
+    batch_sha256: str = ""
+    already_committed: bool = False
+    late_events_dropped: int = 0
+
+
+def compute_batch_sha256(records: Sequence[KafkaRecord]) -> str:
+    """Compute a deterministic SHA-256 manifest digest over ordered Kafka micro-batch records."""
+    canonical_items = [
+        f"{rec.topic}:{rec.partition}:{rec.offset}:{rec.value.get('event_id', '')}:{rec.crc32}"
+        for rec in records
+    ]
+    payload = "|".join(canonical_items).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class BigQueryCompiler:
@@ -86,9 +102,19 @@ PARTITION BY event_date
 CLUSTER BY tenant_id, event_type;
 """
 
-    def compile_idempotent_merge(self, staging_table: str = "stg_telemetry_events") -> str:
+    def compile_idempotent_merge(
+        self,
+        staging_table: str = "stg_telemetry_events",
+        partition_dates: Optional[Sequence[str]] = None,
+    ) -> str:
         core = self.fq_table("core_telemetry_events")
         stg = self.fq_table(staging_table)
+        pruning_clause = ""
+        if partition_dates:
+            normalized_dates = sorted({str(d).strip() for d in partition_dates if str(d).strip()})
+            if normalized_dates:
+                quoted = ", ".join(f"DATE '{d}'" for d in normalized_dates)
+                pruning_clause = f"\n   AND target.event_date IN ({quoted})"
         return f"""-- Idempotent At-Least-Once Deduplicating MERGE into BigQuery Core Table
 MERGE INTO {core} AS target
 USING (
@@ -105,7 +131,7 @@ USING (
   WHERE row_num = 1
 ) AS source
 ON target.event_id = source.event_id
-   AND target.event_date = source.event_date
+   AND target.event_date = source.event_date{pruning_clause}
 WHEN NOT MATCHED THEN
   INSERT (
     event_id, schema_version, tenant_id, event_type, event_ts, event_ts_ms,
@@ -120,6 +146,32 @@ WHEN NOT MATCHED THEN
     source.kafka_offset, source.batch_id
   );
 """
+
+    @staticmethod
+    def estimate_partition_pruning_savings(
+        total_table_partitions: int,
+        touched_partition_dates: Sequence[str],
+        avg_partition_bytes: int = 128 * 1024 * 1024,
+    ) -> Dict[str, Any]:
+        """Quantify BigQuery bytes-scanned reduction from static target.event_date partition pruning."""
+        if total_table_partitions <= 0:
+            raise ValueError("total_table_partitions must be >= 1")
+        if avg_partition_bytes < 0:
+            raise ValueError("avg_partition_bytes must be >= 0")
+        unique_touched = len({str(d).strip() for d in touched_partition_dates if str(d).strip()})
+        scanned_partitions = min(total_table_partitions, max(1, unique_touched))
+        unpruned_bytes = total_table_partitions * avg_partition_bytes
+        pruned_bytes = scanned_partitions * avg_partition_bytes
+        saved_bytes = max(0, unpruned_bytes - pruned_bytes)
+        reduction_ratio = (saved_bytes / unpruned_bytes) if unpruned_bytes > 0 else 0.0
+        return {
+            "total_table_partitions": total_table_partitions,
+            "scanned_partitions": scanned_partitions,
+            "unpruned_bytes": unpruned_bytes,
+            "pruned_bytes": pruned_bytes,
+            "saved_bytes": saved_bytes,
+            "bytes_reduction_ratio": round(reduction_ratio, 6),
+        }
 
 
 class SQLWarehouseLoader:
@@ -202,16 +254,69 @@ class SQLWarehouseLoader:
             )
             """
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS batch_commit_ledger (
+                batch_id VARCHAR PRIMARY KEY,
+                batch_sha256 VARCHAR NOT NULL,
+                records_received BIGINT NOT NULL,
+                new_unique_events_inserted BIGINT NOT NULL,
+                duplicates_dropped BIGINT NOT NULL,
+                late_events_dropped BIGINT NOT NULL,
+                next_offsets_json VARCHAR NOT NULL,
+                committed_at_utc VARCHAR NOT NULL
+            )
+            """
+        )
 
-    def load_micro_batch(self, batch_id: str, records: Sequence[KafkaRecord]) -> BatchLoadResult:
-        """Stage a Kafka micro-batch, deduplicate by event_id in SQL, and refresh the hourly mart."""
+    def load_micro_batch(
+        self,
+        batch_id: str,
+        records: Sequence[KafkaRecord],
+        late_events_dropped: int = 0,
+        next_offsets_override: Optional[Dict[int, int]] = None,
+    ) -> BatchLoadResult:
+        """Stage a Kafka micro-batch, deduplicate by event_id in SQL, record the batch ledger, and refresh the hourly mart."""
+        existing = self.conn.execute(
+            """
+            SELECT batch_sha256, records_received, new_unique_events_inserted,
+                   duplicates_dropped, late_events_dropped, next_offsets_json
+            FROM batch_commit_ledger
+            WHERE batch_id = ?
+            """,
+            (batch_id,),
+        ).fetchone()
+
+        batch_sha256 = compute_batch_sha256(records)
+        if existing is not None:
+            saved_sha, saved_recv, _, _, saved_late, saved_offsets_json = existing
+            if str(saved_sha) != batch_sha256:
+                raise ValueError(
+                    f"Batch ledger SHA-256 conflict for {batch_id}: expected {saved_sha}, got {batch_sha256}"
+                )
+            parsed_offsets = {int(k): int(v) for k, v in json.loads(str(saved_offsets_json)).items()}
+            return BatchLoadResult(
+                batch_id=batch_id,
+                records_received=int(saved_recv),
+                new_unique_events_inserted=0,
+                duplicates_dropped=int(saved_recv),
+                next_offsets=parsed_offsets,
+                batch_sha256=batch_sha256,
+                already_committed=True,
+                late_events_dropped=int(saved_late),
+            )
+
         if not records:
+            resolved_offsets = dict(next_offsets_override) if next_offsets_override else {}
             return BatchLoadResult(
                 batch_id=batch_id,
                 records_received=0,
                 new_unique_events_inserted=0,
                 duplicates_dropped=0,
-                next_offsets={},
+                next_offsets=resolved_offsets,
+                batch_sha256=batch_sha256,
+                already_committed=False,
+                late_events_dropped=late_events_dropped,
             )
 
         rows = []
@@ -322,12 +427,35 @@ class SQLWarehouseLoader:
             """
         )
         self.conn.execute("DELETE FROM stg_telemetry_events WHERE batch_id = ?", (batch_id,))
-        if not self.use_duckdb:
-            self.conn.commit()
 
         after_count = self.core_event_count()
         inserted = after_count - before_count
         duplicates = len(records) - inserted
+        if next_offsets_override is not None:
+            for part, off in next_offsets_override.items():
+                next_offsets[int(part)] = max(next_offsets.get(int(part), 0), int(off))
+
+        committed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        self.conn.execute(
+            """
+            INSERT INTO batch_commit_ledger (
+                batch_id, batch_sha256, records_received, new_unique_events_inserted,
+                duplicates_dropped, late_events_dropped, next_offsets_json, committed_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                batch_id,
+                batch_sha256,
+                len(records),
+                inserted,
+                duplicates,
+                int(late_events_dropped),
+                json.dumps({str(k): int(v) for k, v in sorted(next_offsets.items())}, sort_keys=True),
+                committed_at,
+            ),
+        )
+        if not self.use_duckdb:
+            self.conn.commit()
 
         return BatchLoadResult(
             batch_id=batch_id,
@@ -335,7 +463,44 @@ class SQLWarehouseLoader:
             new_unique_events_inserted=inserted,
             duplicates_dropped=duplicates,
             next_offsets=next_offsets,
+            batch_sha256=batch_sha256,
+            already_committed=False,
+            late_events_dropped=int(late_events_dropped),
         )
+
+    def fetch_batch_ledger(self) -> List[Dict[str, Any]]:
+        """Return all committed micro-batch manifests in chronological order."""
+        rows = self.conn.execute(
+            """
+            SELECT batch_id, batch_sha256, records_received, new_unique_events_inserted,
+                   duplicates_dropped, late_events_dropped, next_offsets_json, committed_at_utc
+            FROM batch_commit_ledger
+            ORDER BY batch_id ASC
+            """
+        ).fetchall()
+        result: List[Dict[str, Any]] = []
+        for r in rows:
+            result.append(
+                {
+                    "batch_id": r[0],
+                    "batch_sha256": r[1],
+                    "records_received": int(r[2]),
+                    "new_unique_events_inserted": int(r[3]),
+                    "duplicates_dropped": int(r[4]),
+                    "late_events_dropped": int(r[5]),
+                    "next_offsets": {int(k): int(v) for k, v in json.loads(str(r[6])).items()},
+                    "committed_at_utc": r[7],
+                }
+            )
+        return result
+
+    def reconcile_checkpoint_offsets(self) -> Dict[int, int]:
+        """Reconstruct the highest warehouse-committed Kafka offset per partition from the batch ledger."""
+        checkpoints: Dict[int, int] = {}
+        for entry in self.fetch_batch_ledger():
+            for part, off in entry["next_offsets"].items():
+                checkpoints[part] = max(checkpoints.get(part, 0), off)
+        return checkpoints
 
     def core_event_count(self) -> int:
         row = self.conn.execute("SELECT COUNT(*) FROM core_telemetry_events").fetchone()
@@ -372,3 +537,95 @@ class SQLWarehouseLoader:
             "max_event_ts",
         ]
         return [dict(zip(cols, r)) for r in rows]
+
+    def compute_window_aggregations(
+        self,
+        window_size_sec: int = 60,
+        slide_size_sec: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Compute tumbling or sliding event-time window aggregations (e.g. 60s, 300s, 3600s) over core events.
+
+        When slide_size_sec is None or equal to window_size_sec, computes disjoint tumbling windows
+        whose sum of event_count and total_amount_cents strictly equals core_telemetry_events.
+        When slide_size_sec < window_size_sec, expands each event into the overlapping sliding windows
+        [window_start_ms, window_end_ms) of length window_size_sec aligned to slide_size_sec multiples.
+        """
+        if window_size_sec <= 0:
+            raise ValueError("window_size_sec must be > 0")
+        slide_sec = window_size_sec if slide_size_sec is None else int(slide_size_sec)
+        if slide_sec <= 0 or slide_sec > window_size_sec or (window_size_sec % slide_sec) != 0:
+            raise ValueError("slide_size_sec must be a positive divisor of window_size_sec")
+
+        window_ms = int(window_size_sec) * 1000
+        slide_ms = int(slide_sec) * 1000
+        overlap_factor = window_ms // slide_ms
+
+        if overlap_factor == 1:
+            rows = self.conn.execute(
+                """
+                SELECT
+                    (event_ts_ms / ?) * ? AS window_start_ms,
+                    ((event_ts_ms / ?) * ?) + ? AS window_end_ms,
+                    tenant_id,
+                    event_type,
+                    COUNT(*) AS event_count,
+                    COUNT(DISTINCT session_id) AS distinct_sessions,
+                    COALESCE(SUM(amount_cents), 0) AS total_amount_cents,
+                    ROUND(AVG(latency_ms), 3) AS avg_latency_ms
+                FROM core_telemetry_events
+                GROUP BY 1, 2, 3, 4
+                ORDER BY window_start_ms ASC, tenant_id ASC, event_type ASC
+                """,
+                (window_ms, window_ms, window_ms, window_ms, window_ms),
+            ).fetchall()
+        else:
+            # Generate k in 0..(overlap_factor - 1) via SQL UNION ALL so both DuckDB and SQLite execute natively
+            offsets_union = " UNION ALL ".join(f"SELECT {k} AS k" for k in range(overlap_factor))
+            rows = self.conn.execute(
+                f"""
+                WITH hop_offsets AS ({offsets_union}),
+                expanded AS (
+                    SELECT
+                        ((c.event_ts_ms / ?) - h.k) * ? AS window_start_ms,
+                        (((c.event_ts_ms / ?) - h.k) * ?) + ? AS window_end_ms,
+                        c.tenant_id,
+                        c.event_type,
+                        c.session_id,
+                        c.amount_cents,
+                        c.latency_ms
+                    FROM core_telemetry_events AS c
+                    CROSS JOIN hop_offsets AS h
+                )
+                SELECT
+                    window_start_ms,
+                    window_end_ms,
+                    tenant_id,
+                    event_type,
+                    COUNT(*) AS event_count,
+                    COUNT(DISTINCT session_id) AS distinct_sessions,
+                    COALESCE(SUM(amount_cents), 0) AS total_amount_cents,
+                    ROUND(AVG(latency_ms), 3) AS avg_latency_ms
+                FROM expanded
+                GROUP BY 1, 2, 3, 4
+                ORDER BY window_start_ms ASC, tenant_id ASC, event_type ASC
+                """,
+                (slide_ms, slide_ms, slide_ms, slide_ms, window_ms),
+            ).fetchall()
+
+        result: List[Dict[str, Any]] = []
+        for r in rows:
+            result.append(
+                {
+                    "window_start_ms": int(r[0]),
+                    "window_end_ms": int(r[1]),
+                    "window_size_sec": int(window_size_sec),
+                    "slide_size_sec": int(slide_sec),
+                    "tenant_id": str(r[2]),
+                    "event_type": str(r[3]),
+                    "event_count": int(r[4]),
+                    "distinct_sessions": int(r[5]),
+                    "total_amount_cents": int(r[6]),
+                    "avg_latency_ms": float(r[7]),
+                }
+            )
+        return result

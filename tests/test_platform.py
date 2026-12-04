@@ -287,6 +287,201 @@ class TestRealTimeDataPlatform(unittest.TestCase):
         self.assertTrue(dlq_fixable.quarantine_id.startswith("dlq-"))
         self.assertTrue(dlq_fixable.replay_eligible)
 
+    def test_event_time_watermarking_and_bounded_out_of_orderness_side_output(self) -> None:
+        # Configure 60-second (60,000 ms) max out-of-orderness tolerance on 1 partition
+        pipeline = StreamingPipeline(num_partitions=1, max_out_of_orderness_ms=60_000)
+        events = [
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-wm-1",
+                "tenant_id": "tenant-wm",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T10:05:00Z",  # advances max_event_ts to 10:05, watermark to 10:04
+                "session_id": "sess-wm-1",
+                "amount_cents": 1000,
+            },
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-wm-2",
+                "tenant_id": "tenant-wm",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T10:04:15Z",  # out-of-order by 45s (<= 60s bound) -> accepted!
+                "session_id": "sess-wm-2",
+                "amount_cents": 2000,
+            },
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-wm-3",
+                "tenant_id": "tenant-wm",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T10:02:30Z",  # late by 150s (> 60s bound, < 10:04 watermark) -> routed to DLQ!
+                "session_id": "sess-wm-3",
+                "amount_cents": 9999,
+            },
+        ]
+        summary = pipeline.ingest_raw_events(events)
+        self.assertEqual(summary.valid_produced, 3)
+
+        batch_res = pipeline.process_next_micro_batch(max_records=10, commit_offsets=True)
+        self.assertEqual(batch_res.records_received, 2)
+        self.assertEqual(batch_res.new_unique_events_inserted, 2)
+        self.assertEqual(batch_res.late_events_dropped, 1)
+        self.assertEqual(pipeline.warehouse.total_amount_cents(), 3000)
+        self.assertEqual(pipeline.diagnostics()["dlq_total_records"], 1)
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 0)
+
+    def test_two_phase_checkpoint_manifest_and_idempotent_batch_ledger(self) -> None:
+        pipeline = StreamingPipeline(num_partitions=2)
+        events = [
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-led-1",
+                "tenant_id": "tenant-1",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T11:00:00Z",
+                "session_id": "sess-1",
+                "amount_cents": 3200,
+            },
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-led-2",
+                "tenant_id": "tenant-2",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T11:01:00Z",
+                "session_id": "sess-2",
+                "amount_cents": 1800,
+            },
+        ]
+        pipeline.ingest_raw_events(events)
+
+        # Phase 1: commit warehouse micro-batch under explicit batch_id without committing Kafka offsets
+        res1 = pipeline.process_next_micro_batch(
+            max_records=10, commit_offsets=False, batch_id="batch-checkpoint-001"
+        )
+        self.assertFalse(res1.already_committed)
+        self.assertEqual(len(res1.batch_sha256), 64)
+        self.assertEqual(res1.new_unique_events_inserted, 2)
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 2)
+
+        # Replay with the exact same batch_id and records -> short-circuits via batch_commit_ledger
+        res_replay = pipeline.process_next_micro_batch(
+            max_records=10, commit_offsets=False, batch_id="batch-checkpoint-001"
+        )
+        self.assertTrue(res_replay.already_committed)
+        self.assertEqual(res_replay.batch_sha256, res1.batch_sha256)
+        self.assertEqual(res_replay.new_unique_events_inserted, 0)
+
+        # Conflicting payload under the same batch_id must raise a SHA-256 ledger conflict
+        with self.assertRaises(ValueError):
+            pipeline.warehouse.load_micro_batch(
+                batch_id="batch-checkpoint-001", records=[]
+            )
+
+        # Phase 2 recovery: reconcile committed offsets directly from SQL batch_commit_ledger
+        reconciled = pipeline.recover_offsets_from_ledger()
+        self.assertEqual(reconciled, res1.next_offsets)
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 0)
+        ledger_entries = pipeline.warehouse.fetch_batch_ledger()
+        self.assertEqual(len(ledger_entries), 1)
+        self.assertEqual(ledger_entries[0]["batch_id"], "batch-checkpoint-001")
+
+    def test_tumbling_and_sliding_window_sql_aggregations_parity(self) -> None:
+        pipeline = StreamingPipeline(num_partitions=2)
+        events = [
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-win-1",
+                "tenant_id": "tenant-win",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T12:00:10Z",
+                "session_id": "s1",
+                "amount_cents": 1000,
+                "latency_ms": 10.0,
+            },
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-win-2",
+                "tenant_id": "tenant-win",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T12:00:50Z",
+                "session_id": "s2",
+                "amount_cents": 1500,
+                "latency_ms": 20.0,
+            },
+            {
+                "schema_version": "1.0",
+                "event_id": "evt-win-3",
+                "tenant_id": "tenant-win",
+                "event_type": "payment_captured",
+                "event_ts": "2026-11-26T12:02:05Z",
+                "session_id": "s1",
+                "amount_cents": 2500,
+                "latency_ms": 30.0,
+            },
+        ]
+        pipeline.ingest_raw_events(events)
+        pipeline.process_next_micro_batch(max_records=10, commit_offsets=True)
+
+        # 1. Disjoint tumbling windows (1-min = 60s, 5-min = 300s, 1-hour = 3600s) must conserve total events and cents
+        for win_sec in (60, 300, 3600):
+            tumbling = pipeline.warehouse.compute_window_aggregations(window_size_sec=win_sec)
+            self.assertEqual(sum(w["event_count"] for w in tumbling), 3)
+            self.assertEqual(sum(w["total_amount_cents"] for w in tumbling), 5000)
+
+        # 2. Sliding windows (window=300s, slide=60s -> overlap factor 5x -> each event belongs to 5 windows)
+        sliding = pipeline.warehouse.compute_window_aggregations(
+            window_size_sec=300, slide_size_sec=60
+        )
+        self.assertEqual(sum(w["event_count"] for w in sliding), 3 * 5)
+        self.assertEqual(sum(w["total_amount_cents"] for w in sliding), 5000 * 5)
+
+    def test_inactivity_session_windowization_and_out_of_order_bridge_merging(self) -> None:
+        from rt_data_platform.pipeline import InactivitySessionWindowizer
+
+        # 30-second (30,000 ms) inactivity gap
+        sessionizer = InactivitySessionWindowizer(inactivity_gap_ms=30_000)
+
+        # Event 1 at t=100,000 ms
+        sessionizer.observe("e1", "tenant-a", "user-sess-1", 100_000, 500)
+        # Event 2 at t=150,000 ms (gap = 50,000 ms > 30,000 ms -> splits into 2 separate session windows!)
+        windows_before = sessionizer.observe("e2", "tenant-a", "user-sess-1", 150_000, 700)
+        self.assertEqual(len(windows_before), 2)
+        self.assertEqual(windows_before[0].total_amount_cents, 500)
+        self.assertEqual(windows_before[1].total_amount_cents, 700)
+
+        # Out-of-order bridge event arrives at t=125,000 ms (within 25s of e1 and 25s of e2 <= 30s gap)
+        # Must dynamically coalesce both split intervals into 1 unified session window [100_000, 150_000]!
+        windows_after = sessionizer.observe("e_bridge", "tenant-a", "user-sess-1", 125_000, 300)
+        self.assertEqual(len(windows_after), 1)
+        self.assertEqual(windows_after[0].start_ts_ms, 100_000)
+        self.assertEqual(windows_after[0].end_ts_ms, 150_000)
+        self.assertEqual(windows_after[0].event_count, 3)
+        self.assertEqual(windows_after[0].total_amount_cents, 1500)
+
+        # Duplicate replay of e_bridge must be idempotent
+        windows_dup = sessionizer.observe("e_bridge", "tenant-a", "user-sess-1", 125_000, 300)
+        self.assertEqual(len(windows_dup), 1)
+        self.assertEqual(windows_dup[0].total_amount_cents, 1500)
+
+    def test_bigquery_partition_pruned_merge_optimizer(self) -> None:
+        from rt_data_platform.warehouse import BigQueryCompiler
+
+        compiler = BigQueryCompiler("proj-prod", "telemetry_ds")
+        sql = compiler.compile_idempotent_merge(
+            staging_table="stg_telemetry_events",
+            partition_dates=["2026-11-27", "2026-11-26", "2026-11-26"],
+        )
+        self.assertIn(
+            "AND target.event_date IN (DATE '2026-11-26', DATE '2026-11-27')",
+            sql,
+        )
+        savings = compiler.estimate_partition_pruning_savings(
+            total_table_partitions=365,
+            touched_partition_dates=["2026-11-26", "2026-11-27"],
+            avg_partition_bytes=100_000_000,
+        )
+        self.assertEqual(savings["scanned_partitions"], 2)
+        self.assertGreater(savings["bytes_reduction_ratio"], 0.99)
 
 
 if __name__ == "__main__":
