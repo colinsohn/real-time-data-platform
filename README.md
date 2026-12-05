@@ -102,3 +102,17 @@ Measured on Apple Silicon (`arm64`, Python 3.14.7, DuckDB 1.4.2, `seed = 2026112
 ## BigQuery Standard SQL Schema & Idempotent `MERGE` ([`sql/bigquery_schema.sql`](sql/bigquery_schema.sql))
 
 The BigQuery compiler (`BigQueryCompiler`) emits partitioned (`PARTITION BY event_date` with `require_partition_filter = TRUE`) and clustered (`CLUSTER BY tenant_id, event_type`) DDL alongside an idempotent staging-to-core `MERGE` query that deduplicates both intra-batch and historical `event_id` collisions.
+
+### Offset checkpoint failure semantics
+
+`PartitionedTopicLog.commit_offsets` validates the entire candidate before any
+mutation. Disk-backed checkpoints use a flushed, fsynced sibling temporary file,
+an atomic replacement, then a directory fsync. Before replacement, validation or
+I/O errors preserve the previous snapshot and in-memory offsets. After replacement,
+`OffsetCommitDurabilityError` means the new snapshot is visible and memory agrees,
+but power-loss durability could not be confirmed; inspect or retry the same offsets.
+A process exit around replacement leaves a complete old or new snapshot. Staging
+files left by a killed process are ignored on restart. One writer owns each storage
+directory; this does not provide concurrent-writer coordination or guarantees for
+filesystems that lack atomic replacement/fsync semantics. Topic append durability
+is separate and is not strengthened by this checkpoint change.
