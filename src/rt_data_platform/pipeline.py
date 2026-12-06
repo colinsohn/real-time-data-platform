@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .contract import DeadLetterRecord, validate_raw_event
 from .kafka_log import KafkaRecord, PartitionedTopicLog
@@ -142,6 +142,20 @@ class IngestionSummary:
     total_submitted: int
     valid_produced: int
     dead_letter_produced: int
+
+
+@dataclass(frozen=True)
+class DeadLetterReplayResult:
+    """Summary of transactional dead-letter repair and warehouse backfill replay."""
+
+    dlq_records_inspected: int
+    repaired_and_replayed: int
+    unrepairable_skipped: int
+    warehouse_inserted: int
+    duplicates_dropped: int
+    replayed_quarantine_ids: Tuple[str, ...]
+    skipped_quarantine_ids: Tuple[str, ...]
+    dlq_offsets_committed: Dict[int, int]
 
 
 class StreamingPipeline:
@@ -283,6 +297,133 @@ class StreamingPipeline:
                 next_offsets=ledger_offsets,
             )
         return ledger_offsets
+
+    def replay_dead_letters(
+        self,
+        max_records: int = 500,
+        replay_consumer_group: str = "cg-dlq-replayer-v1",
+        assume_utc_for_naive_ts: bool = False,
+        allow_late_backfill: bool = True,
+        repair_fn: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
+        commit_dlq_offsets: bool = True,
+        batch_id: Optional[str] = None,
+    ) -> DeadLetterReplayResult:
+        """Inspect uncommitted events.dlq.v1 records, repair eligible payloads, load deduplicated backfill, and commit DLQ offsets.
+
+        Invariants:
+        - Non-replayable records (e.g. MALFORMED_JSON, UNSUPPORTED_SCHEMA_VERSION) are skipped unless repair_fn returns a valid dict.
+        - Every repaired payload is re-validated against validate_raw_event() before entering the warehouse.
+        - Warehouse deduplication by event_id ensures replaying an already-committed event adds 0 duplicate rows/cents.
+        - DLQ offsets are committed atomically only after warehouse backfill completes.
+        """
+        dlq_records = self.dlq_topic.poll_uncommitted(
+            consumer_group=replay_consumer_group,
+            max_records=max_records,
+        )
+        if not dlq_records:
+            return DeadLetterReplayResult(
+                dlq_records_inspected=0,
+                repaired_and_replayed=0,
+                unrepairable_skipped=0,
+                warehouse_inserted=0,
+                duplicates_dropped=0,
+                replayed_quarantine_ids=(),
+                skipped_quarantine_ids=(),
+                dlq_offsets_committed={},
+            )
+
+        replayed_kafka_records: List[KafkaRecord] = []
+        replayed_ids: List[str] = []
+        skipped_ids: List[str] = []
+        dlq_next_offsets: Dict[int, int] = {}
+
+        for rec in dlq_records:
+            dlq_next_offsets[rec.partition] = max(
+                dlq_next_offsets.get(rec.partition, 0), rec.offset + 1
+            )
+            dlq_val = rec.value
+            qid = str(dlq_val.get("quarantine_id", f"dlq-p{rec.partition}-o{rec.offset}"))
+            reason = str(dlq_val.get("reason_code", ""))
+            replay_eligible = bool(dlq_val.get("replay_eligible", False))
+
+            candidate_obj: Optional[Mapping[str, Any]] = None
+            if repair_fn is not None:
+                candidate_obj = repair_fn(dlq_val)
+            elif replay_eligible:
+                try:
+                    parsed = json.loads(str(dlq_val.get("raw_payload", "")))
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    if reason == "LATE_EVENT_BEYOND_WATERMARK" and allow_late_backfill:
+                        repaired = dict(parsed)
+                        if isinstance(repaired.get("attributes_json"), str) and "attributes" not in repaired:
+                            try:
+                                repaired["attributes"] = json.loads(repaired["attributes_json"])
+                            except Exception:
+                                repaired["attributes"] = {}
+                        candidate_obj = repaired
+                    elif reason == "INVALID_TIMESTAMP" and assume_utc_for_naive_ts:
+                        ts_val = str(parsed.get("event_ts", "")).strip()
+                        if ts_val and not ts_val.endswith("Z") and "+" not in ts_val and "-" not in ts_val[10:]:
+                            repaired = dict(parsed)
+                            repaired["event_ts"] = ts_val + "Z"
+                            candidate_obj = repaired
+
+            if candidate_obj is None:
+                skipped_ids.append(qid)
+                continue
+
+            event, err_dlq = validate_raw_event(candidate_obj, ingested_at_ms=rec.timestamp_ms)
+            if event is None or err_dlq is not None:
+                skipped_ids.append(qid)
+                continue
+
+            replayed_kafka_records.append(
+                KafkaRecord(
+                    topic="events.dlq.replay.v1",
+                    partition=rec.partition,
+                    offset=rec.offset,
+                    key=event.tenant_id,
+                    value=event.to_dict(),
+                    timestamp_ms=event.event_ts_ms,
+                    crc32=rec.crc32,
+                )
+            )
+            replayed_ids.append(qid)
+
+        inserted = 0
+        duplicates = 0
+        if replayed_kafka_records:
+            if batch_id is None:
+                self._batch_seq += 1
+                batch_id = f"dlq-replay-{self._batch_seq:05d}"
+            load_res = self.warehouse.load_micro_batch(
+                batch_id=batch_id,
+                records=replayed_kafka_records,
+                record_offsets=False,
+            )
+            inserted = load_res.new_unique_events_inserted
+            duplicates = load_res.duplicates_dropped
+
+        committed_dlq: Dict[int, int] = {}
+        if commit_dlq_offsets and dlq_next_offsets:
+            self.dlq_topic.commit_offsets(
+                consumer_group=replay_consumer_group,
+                next_offsets=dlq_next_offsets,
+            )
+            committed_dlq = dlq_next_offsets
+
+        return DeadLetterReplayResult(
+            dlq_records_inspected=len(dlq_records),
+            repaired_and_replayed=len(replayed_ids),
+            unrepairable_skipped=len(skipped_ids),
+            warehouse_inserted=inserted,
+            duplicates_dropped=duplicates,
+            replayed_quarantine_ids=tuple(replayed_ids),
+            skipped_quarantine_ids=tuple(skipped_ids),
+            dlq_offsets_committed=committed_dlq,
+        )
 
     def diagnostics(self) -> Dict[str, Any]:
         """Return end-to-end topic watermarks, consumer lag, DLQ depth, and warehouse totals."""

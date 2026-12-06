@@ -42,6 +42,9 @@ python -B -m rt_data_platform.cli demo
 
 # 4. Run the reproducible 11,200-payload benchmark
 python -B -m rt_data_platform.cli benchmark --output reports/benchmark_day01.json
+
+# 5. Run the disk-backed crash-recovery chaos suite, Parquet compression audit & DLQ replay audit
+python -B -m rt_data_platform.cli chaos-audit --output reports/parquet_and_chaos_day08.json
 ```
 
 ---
@@ -116,3 +119,16 @@ files left by a killed process are ignored on restart. One writer owns each stor
 directory; this does not provide concurrent-writer coordination or guarantees for
 filesystems that lack atomic replacement/fsync semantics. Topic append durability
 is separate and is not strengthened by this checkpoint change.
+
+---
+
+## Columnar Parquet Sink, DLQ Replay & Chaos Recovery Audit ([`reports/parquet_and_chaos_day08.json`](reports/parquet_and_chaos_day08.json))
+
+Measured on Apple Silicon (`arm64`, Python 3.13.2, DuckDB, `seed = 20261205`) across `2,000` unique events (`+200` duplicates, `+40` invalid payloads) over `8` disk-backed partitions:
+
+- **Crash-Injection & Subprocess Recovery**: `5` alternating crash-before-offset-commit injections across `9` micro-batches (recovered via `3` SQL `batch_commit_ledger` reconciliations and `2` idempotent replays) plus a real subprocess `os._exit(73)` kill at the `os.replace()` offset-checkpoint boundary preserved exact `2,000/2,000` unique events, `19,949,897` conserved cents, and `0` final consumer lag.
+- **Columnar Parquet Micro-Batch Sink** (`935,239` bytes raw NDJSON baseline, atomic temp-file + `fsync` + `os.replace`, SHA-256 + read-back conservation manifest verified):
+  - `ZSTD`: `41,606` bytes (**`22.48x`** compression vs. NDJSON, `124.8 ms`)
+  - `SNAPPY`: `77,471` bytes (**`12.07x`** compression vs. NDJSON, `103.2 ms`)
+  - `UNCOMPRESSED`: `204,178` bytes (**`4.58x`** columnar layout savings vs. NDJSON, `102.1 ms`)
+- **Transactional DLQ Repair & Replay (`replay_dead_letters`)**: Replays eligible `LATE_EVENT_BEYOND_WATERMARK` and repairable `INVALID_TIMESTAMP` records via out-of-band `events.dlq.replay.v1` backfill with `event_id` deduplication, safely skips unrepairable `MALFORMED_JSON`, and never advances or skips unconsumed `events.raw.v1` consumer offsets.

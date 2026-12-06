@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence
 
 from .kafka_log import KafkaRecord
@@ -275,6 +277,7 @@ class SQLWarehouseLoader:
         records: Sequence[KafkaRecord],
         late_events_dropped: int = 0,
         next_offsets_override: Optional[Dict[int, int]] = None,
+        record_offsets: bool = True,
     ) -> BatchLoadResult:
         """Stage a Kafka micro-batch, deduplicate by event_id in SQL, record the batch ledger, and refresh the hourly mart."""
         existing = self.conn.execute(
@@ -343,9 +346,10 @@ class SQLWarehouseLoader:
                     int(rec.offset),
                 )
             )
-            next_offsets[rec.partition] = max(
-                next_offsets.get(rec.partition, 0), rec.offset + 1
-            )
+            if record_offsets:
+                next_offsets[rec.partition] = max(
+                    next_offsets.get(rec.partition, 0), rec.offset + 1
+                )
 
         before_count = self.core_event_count()
 
@@ -629,3 +633,208 @@ class SQLWarehouseLoader:
                 }
             )
         return result
+
+    def export_parquet_micro_batch(
+        self,
+        output_path: Path,
+        compression: str = "ZSTD",
+        batch_id: Optional[str] = None,
+        manifest_path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Export deduplicated core events to an atomic Parquet file with SHA-256 and conservation manifest."""
+        if not self.use_duckdb:
+            raise RuntimeError("Columnar Parquet export requires DuckDB")
+
+        codec = str(compression).upper().strip()
+        allowed_codecs = {"ZSTD", "SNAPPY", "GZIP", "UNCOMPRESSED"}
+        if codec not in allowed_codecs:
+            raise ValueError(f"Unsupported Parquet compression '{compression}'; expected one of {sorted(allowed_codecs)}")
+
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_manifest = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else target.with_name(target.stem + ".manifest.json")
+        )
+
+        # Fetch canonical rows to compute honest raw NDJSON byte baseline & SQL conservation totals
+        if batch_id is not None:
+            sql_rows = self.conn.execute(
+                """
+                SELECT event_id, schema_version, tenant_id, event_type, event_ts,
+                       event_ts_ms, event_date, event_hour_utc, session_id, amount_cents,
+                       latency_ms, attributes_json, kafka_topic, kafka_partition,
+                       kafka_offset, batch_id
+                FROM core_telemetry_events
+                WHERE batch_id = ?
+                ORDER BY event_ts_ms ASC, event_id ASC
+                """,
+                (batch_id,),
+            ).fetchall()
+        else:
+            sql_rows = self.conn.execute(
+                """
+                SELECT event_id, schema_version, tenant_id, event_type, event_ts,
+                       event_ts_ms, event_date, event_hour_utc, session_id, amount_cents,
+                       latency_ms, attributes_json, kafka_topic, kafka_partition,
+                       kafka_offset, batch_id
+                FROM core_telemetry_events
+                ORDER BY event_ts_ms ASC, event_id ASC
+                """
+            ).fetchall()
+
+        col_names = [
+            "event_id",
+            "schema_version",
+            "tenant_id",
+            "event_type",
+            "event_ts",
+            "event_ts_ms",
+            "event_date",
+            "event_hour_utc",
+            "session_id",
+            "amount_cents",
+            "latency_ms",
+            "attributes_json",
+            "kafka_topic",
+            "kafka_partition",
+            "kafka_offset",
+            "batch_id",
+        ]
+        raw_json_bytes = sum(
+            len((json.dumps(dict(zip(col_names, row)), sort_keys=True) + "\n").encode("utf-8"))
+            for row in sql_rows
+        )
+        expected_row_count = len(sql_rows)
+        expected_total_cents = sum(int(row[9]) for row in sql_rows)
+
+        # Write to sibling temporary file, fsync, and atomically replace target
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=target.name + ".",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            escaped_tmp = str(tmp_path).replace("'", "''")
+            if batch_id is not None:
+                escaped_bid = str(batch_id).replace("'", "''")
+                query = (
+                    "SELECT event_id, schema_version, tenant_id, event_type, event_ts, "
+                    "event_ts_ms, event_date, event_hour_utc, session_id, amount_cents, "
+                    "latency_ms, attributes_json, kafka_topic, kafka_partition, "
+                    f"kafka_offset, batch_id FROM core_telemetry_events WHERE batch_id = '{escaped_bid}' "
+                    "ORDER BY event_ts_ms ASC, event_id ASC"
+                )
+            else:
+                query = (
+                    "SELECT event_id, schema_version, tenant_id, event_type, event_ts, "
+                    "event_ts_ms, event_date, event_hour_utc, session_id, amount_cents, "
+                    "latency_ms, attributes_json, kafka_topic, kafka_partition, "
+                    "kafka_offset, batch_id FROM core_telemetry_events "
+                    "ORDER BY event_ts_ms ASC, event_id ASC"
+                )
+            self.conn.execute(
+                f"COPY ({query}) TO '{escaped_tmp}' (FORMAT PARQUET, COMPRESSION '{codec}')"
+            )
+            with open(tmp_path, "rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None  # type: ignore[assignment]
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        # Read-back verification from the published Parquet file
+        escaped_target = str(target).replace("'", "''")
+        readback = self.conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) FROM read_parquet('{escaped_target}')"
+        ).fetchone()
+        pq_rows = int(readback[0]) if readback else 0
+        pq_cents = int(readback[1]) if readback else 0
+        if pq_rows != expected_row_count or pq_cents != expected_total_cents:
+            raise RuntimeError(
+                f"Parquet read-back mismatch: rows {pq_rows} vs {expected_row_count}, "
+                f"cents {pq_cents} vs {expected_total_cents}"
+            )
+
+        parquet_bytes = target.stat().st_size
+        sha256_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+        compression_ratio = round(raw_json_bytes / max(parquet_bytes, 1), 3) if expected_row_count > 0 else 1.0
+
+        manifest: Dict[str, Any] = {
+            "parquet_file": target.name,
+            "parquet_path": str(target),
+            "compression": codec,
+            "batch_id_filter": batch_id,
+            "row_count": pq_rows,
+            "total_amount_cents": pq_cents,
+            "raw_ndjson_bytes": raw_json_bytes,
+            "parquet_bytes": parquet_bytes,
+            "compression_ratio_vs_ndjson": compression_ratio,
+            "parquet_sha256": sha256_hash,
+            "exported_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        }
+
+        m_tmp: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=resolved_manifest.parent,
+                prefix=resolved_manifest.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as mfh:
+                m_tmp = Path(mfh.name)
+                json.dump(manifest, mfh, indent=2, sort_keys=True)
+                mfh.write("\n")
+                mfh.flush()
+                os.fsync(mfh.fileno())
+            os.replace(m_tmp, resolved_manifest)
+            m_tmp = None
+        finally:
+            if m_tmp is not None:
+                m_tmp.unlink(missing_ok=True)
+
+        manifest["manifest_path"] = str(resolved_manifest)
+        return manifest
+
+    def verify_parquet_manifest(self, manifest_path: Path) -> Dict[str, Any]:
+        """Verify Parquet file SHA-256 digest, row count, and financial conservation against its manifest."""
+        if not self.use_duckdb:
+            raise RuntimeError("Parquet manifest verification requires DuckDB")
+        mpath = Path(manifest_path)
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        pq_path = Path(manifest["parquet_path"])
+        if not pq_path.exists():
+            pq_path = mpath.parent / str(manifest["parquet_file"])
+        if not pq_path.exists():
+            raise FileNotFoundError(f"Parquet file missing: {pq_path}")
+
+        actual_sha256 = hashlib.sha256(pq_path.read_bytes()).hexdigest()
+        if actual_sha256 != manifest["parquet_sha256"]:
+            raise ValueError(
+                f"Parquet SHA-256 mismatch for {pq_path.name}: expected {manifest['parquet_sha256']}, got {actual_sha256}"
+            )
+
+        escaped = str(pq_path).replace("'", "''")
+        readback = self.conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) FROM read_parquet('{escaped}')"
+        ).fetchone()
+        obs_rows = int(readback[0]) if readback else 0
+        obs_cents = int(readback[1]) if readback else 0
+        if obs_rows != int(manifest["row_count"]) or obs_cents != int(manifest["total_amount_cents"]):
+            raise ValueError(
+                f"Parquet conservation mismatch: rows {obs_rows} vs {manifest['row_count']}, "
+                f"cents {obs_cents} vs {manifest['total_amount_cents']}"
+            )
+        return {
+            "verified": True,
+            "parquet_file": pq_path.name,
+            "sha256_match": True,
+            "row_count": obs_rows,
+            "total_amount_cents": obs_cents,
+        }

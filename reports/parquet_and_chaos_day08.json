@@ -1,0 +1,67 @@
+{
+  "audit": "real-time-data-platform-day08-parquet-dlq-chaos",
+  "environment": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python_version": "3.13.2",
+    "sql_engine": "duckdb"
+  },
+  "chaos_recovery": {
+    "seed": 20261205,
+    "unique_events": 2000,
+    "duplicates_submitted": 200,
+    "invalid_submitted": 40,
+    "valid_produced": 2200,
+    "batches_committed": 9,
+    "injected_before_offset_commit_crashes": 5,
+    "ledger_offset_recoveries": 3,
+    "idempotent_replay_recoveries": 2,
+    "subprocess_sigkill_replace_boundary_exit_code": 73,
+    "observed_unique_events": 2000,
+    "expected_total_amount_cents": 19949897,
+    "observed_total_amount_cents": 19949897,
+    "consumer_total_lag": 0,
+    "conservation_verified": true,
+    "elapsed_sec": 7.8943
+  },
+  "parquet_compression_audit": {
+    "ZSTD": {
+      "export_elapsed_ms": 124.8,
+      "row_count": 2000,
+      "total_amount_cents": 19949897,
+      "raw_ndjson_bytes": 935239,
+      "parquet_bytes": 41606,
+      "compression_ratio_vs_ndjson": 22.478,
+      "parquet_sha256": "c1f636f7b605090116016c7a8a0b5c89ed8a0bc55f2b1bafe38cb4a140300d3b",
+      "manifest_verified": true
+    },
+    "SNAPPY": {
+      "export_elapsed_ms": 103.153,
+      "row_count": 2000,
+      "total_amount_cents": 19949897,
+      "raw_ndjson_bytes": 935239,
+      "parquet_bytes": 77471,
+      "compression_ratio_vs_ndjson": 12.072,
+      "parquet_sha256": "8586911df4fbe2539960898d571e8d814b4eb959c32773fe9318f502a0058629",
+      "manifest_verified": true
+    },
+    "UNCOMPRESSED": {
+      "export_elapsed_ms": 102.054,
+      "row_count": 2000,
+      "total_amount_cents": 19949897,
+      "raw_ndjson_bytes": 935239,
+      "parquet_bytes": 204178,
+      "compression_ratio_vs_ndjson": 4.581,
+      "parquet_sha256": "48211c9c9dfc4d2927b40507b61050c722636fe75c4499991bbc498de50dc390",
+      "manifest_verified": true
+    }
+  },
+  "dlq_repair_replay_audit": {
+    "dlq_records_inspected": 3,
+    "repaired_and_replayed": 2,
+    "unrepairable_skipped": 1,
+    "warehouse_inserted": 2,
+    "post_replay_unique_events": 3,
+    "post_replay_total_amount_cents": 5000
+  }
+}

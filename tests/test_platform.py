@@ -483,6 +483,154 @@ class TestRealTimeDataPlatform(unittest.TestCase):
         self.assertEqual(savings["scanned_partitions"], 2)
         self.assertGreater(savings["bytes_reduction_ratio"], 0.99)
 
+    def test_columnar_parquet_micro_batch_sink_and_sha256_corruption_detection(self) -> None:
+        pipeline = StreamingPipeline(num_partitions=4)
+        events = [
+            {
+                "schema_version": "1.0",
+                "event_id": f"evt-pq-{i:03d}",
+                "tenant_id": f"tenant-{i % 4:02d}",
+                "event_type": "payment_captured",
+                "event_ts": f"2026-12-05T08:{i % 60:02d}:00Z",
+                "session_id": f"sess-{i % 10:02d}",
+                "amount_cents": 1000 + i * 25,
+                "latency_ms": 12.5,
+                "attributes": {"region": "us-west1"},
+            }
+            for i in range(60)
+        ]
+        pipeline.ingest_raw_events(events)
+        pipeline.process_next_micro_batch(max_records=100, commit_offsets=True, batch_id="pq-b1")
+        expected_cents = sum(1000 + i * 25 for i in range(60))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "batch_pq_b1.parquet"
+            manifest = pipeline.warehouse.export_parquet_micro_batch(
+                output_path=pq_path,
+                compression="ZSTD",
+                batch_id="pq-b1",
+            )
+            self.assertEqual(manifest["row_count"], 60)
+            self.assertEqual(manifest["total_amount_cents"], expected_cents)
+            self.assertGreater(manifest["compression_ratio_vs_ndjson"], 1.5)
+            self.assertEqual(len(manifest["parquet_sha256"]), 64)
+
+            verified = pipeline.warehouse.verify_parquet_manifest(Path(manifest["manifest_path"]))
+            self.assertTrue(verified["verified"])
+            self.assertEqual(verified["total_amount_cents"], expected_cents)
+
+            # Tamper with a single byte of the Parquet file -> SHA-256 verification must fail closed
+            raw_bytes = bytearray(pq_path.read_bytes())
+            raw_bytes[0] ^= 0xFF
+            pq_path.write_bytes(bytes(raw_bytes))
+            with self.assertRaises(ValueError):
+                pipeline.warehouse.verify_parquet_manifest(Path(manifest["manifest_path"]))
+
+            # Unsupported compression codec must be rejected
+            with self.assertRaises(ValueError):
+                pipeline.warehouse.export_parquet_micro_batch(
+                    output_path=Path(tmp) / "bad.parquet",
+                    compression="INVALID_CODEC",
+                )
+
+    def test_dead_letter_repair_replay_preserves_raw_offsets_and_deduplicates(self) -> None:
+        pipeline = StreamingPipeline(num_partitions=1, max_out_of_orderness_ms=60_000)
+        pipeline.ingest_raw_events(
+            [
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-on-time",
+                    "tenant_id": "t1",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T12:10:00Z",
+                    "session_id": "s1",
+                    "amount_cents": 2000,
+                },
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-late-dlq",
+                    "tenant_id": "t1",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T12:04:00Z",  # > 60s behind watermark -> DLQ
+                    "session_id": "s2",
+                    "amount_cents": 3500,
+                },
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-naive-ts",
+                    "tenant_id": "t1",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T12:09:30",  # missing TZ -> INVALID_TIMESTAMP
+                    "session_id": "s3",
+                    "amount_cents": 1500,
+                },
+                "{unparseable_json_payload",
+            ]
+        )
+        pipeline.process_next_micro_batch(max_records=10, commit_offsets=True)
+        self.assertEqual(pipeline.warehouse.core_event_count(), 1)
+        self.assertEqual(pipeline.warehouse.total_amount_cents(), 2000)
+        self.assertEqual(pipeline.diagnostics()["dlq_total_records"], 3)
+
+        # Produce a fresh unconsumed raw event BEFORE running DLQ replay to verify raw offsets are never skipped
+        pipeline.ingest_raw_events(
+            [
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-pending-raw",
+                    "tenant_id": "t1",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T12:11:00Z",
+                    "session_id": "s4",
+                    "amount_cents": 4000,
+                }
+            ]
+        )
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 1)
+
+        # Replay repairable DLQ entries (late + naive-ts); unparseable JSON must be safely skipped
+        replay = pipeline.replay_dead_letters(
+            assume_utc_for_naive_ts=True,
+            allow_late_backfill=True,
+        )
+        self.assertEqual(replay.dlq_records_inspected, 3)
+        self.assertEqual(replay.repaired_and_replayed, 2)
+        self.assertEqual(replay.unrepairable_skipped, 1)
+        self.assertEqual(replay.warehouse_inserted, 2)
+        self.assertEqual(replay.duplicates_dropped, 0)
+        # Pending raw event must STILL be waiting (unskipped) in raw_topic!
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 1)
+        # Re-running replay_dead_letters finds 0 uncommitted DLQ records
+        replay_again = pipeline.replay_dead_letters(assume_utc_for_naive_ts=True)
+        self.assertEqual(replay_again.dlq_records_inspected, 0)
+
+        # Process the pending raw event -> all 4 unique events conserved (2000+3500+1500+4000 = 11000)
+        pipeline.process_next_micro_batch(max_records=10, commit_offsets=True)
+        self.assertEqual(pipeline.diagnostics()["consumer_total_lag"], 0)
+        self.assertEqual(pipeline.warehouse.core_event_count(), 4)
+        self.assertEqual(pipeline.warehouse.total_amount_cents(), 11000)
+
+    def test_disk_backed_chaos_crash_recovery_and_parquet_audit(self) -> None:
+        from rt_data_platform.cli import run_parquet_and_chaos_audit
+
+        report = run_parquet_and_chaos_audit(
+            num_unique_events=400,
+            num_partitions=4,
+            batch_size=100,
+            seed=20261205,
+        )
+        self.assertTrue(report["chaos_recovery"]["conservation_verified"])
+        self.assertEqual(report["chaos_recovery"]["observed_unique_events"], 400)
+        self.assertEqual(report["chaos_recovery"]["consumer_total_lag"], 0)
+        self.assertGreater(report["chaos_recovery"]["injected_before_offset_commit_crashes"], 0)
+        self.assertEqual(report["chaos_recovery"]["subprocess_sigkill_replace_boundary_exit_code"], 73)
+        self.assertTrue(report["parquet_compression_audit"]["ZSTD"]["manifest_verified"])
+        self.assertGreater(
+            report["parquet_compression_audit"]["ZSTD"]["compression_ratio_vs_ndjson"], 1.5
+        )
+        self.assertEqual(report["dlq_repair_replay_audit"]["repaired_and_replayed"], 2)
+        self.assertEqual(report["dlq_repair_replay_audit"]["unrepairable_skipped"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

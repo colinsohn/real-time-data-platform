@@ -6,9 +6,13 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import random
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Sequence
 
@@ -293,6 +297,230 @@ def run_demo() -> int:
     return 0
 
 
+def run_parquet_and_chaos_audit(
+    num_unique_events: int = 2000,
+    num_partitions: int = 8,
+    batch_size: int = 250,
+    seed: int = 20261205,
+) -> Dict[str, Any]:
+    """Run disk-backed crash-injection recovery chaos suite, Parquet compression audit, and DLQ replay audit."""
+    workload = generate_synthetic_workload(
+        num_unique_events=num_unique_events,
+        duplicate_rate=0.10,
+        invalid_rate=0.02,
+        seed=seed,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log_dir = root / "kafka_logs"
+        db_path = root / "warehouse.duckdb"
+        pq_dir = root / "parquet_sink"
+
+        # 1. Disk-backed ingestion
+        pipeline = StreamingPipeline(
+            num_partitions=num_partitions,
+            storage_dir=log_dir,
+            db_path=db_path,
+        )
+        t0 = time.perf_counter()
+        ingest_summary = pipeline.ingest_raw_events(
+            workload["stream"],
+            ingested_at_ms=1796428800000,
+        )
+        pipeline.warehouse.conn.close()
+
+        # 2. Chaos processing: inject crash-before-offset-commit on alternating batches & reload from disk
+        batches_committed = 0
+        injected_crashes = 0
+        ledger_recoveries = 0
+        idempotent_replays = 0
+        step = 0
+
+        while True:
+            step += 1
+            worker = StreamingPipeline(
+                num_partitions=num_partitions,
+                storage_dir=log_dir,
+                db_path=db_path,
+            )
+            simulate_crash = (step % 2 == 1)
+            batch_id = f"chaos-batch-{step:04d}"
+            res = worker.process_next_micro_batch(
+                max_records=batch_size,
+                commit_offsets=not simulate_crash,
+                batch_id=batch_id,
+            )
+            if res.records_received == 0:
+                worker.warehouse.conn.close()
+                break
+
+            batches_committed += 1
+            if simulate_crash:
+                injected_crashes += 1
+                worker.warehouse.conn.close()
+
+                # Restart a brand-new worker instance from disk and recover using either ledger or idempotent replay
+                restarted = StreamingPipeline(
+                    num_partitions=num_partitions,
+                    storage_dir=log_dir,
+                    db_path=db_path,
+                )
+                if injected_crashes % 2 == 1:
+                    restarted.recover_offsets_from_ledger()
+                    ledger_recoveries += 1
+                else:
+                    replay_res = restarted.process_next_micro_batch(
+                        max_records=batch_size,
+                        commit_offsets=True,
+                        batch_id=f"{batch_id}-replay",
+                    )
+                    assert replay_res.new_unique_events_inserted == 0
+                    idempotent_replays += 1
+                restarted.warehouse.conn.close()
+            else:
+                worker.warehouse.conn.close()
+
+        # 3. Subprocess os._exit(73) crash test at the offset-checkpoint replacement boundary
+        crash_script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "from rt_data_platform.kafka_log import PartitionedTopicLog\n"
+            "log = PartitionedTopicLog('events.raw.v1', int(sys.argv[2]), Path(sys.argv[1]))\n"
+            "def crash(src, dst):\n"
+            "    os._exit(73)\n"
+            "with patch('rt_data_platform.kafka_log.os.replace', side_effect=crash):\n"
+            "    log.commit_offsets('cg-warehouse-loader-v1', {0: log.committed_offset('cg-warehouse-loader-v1', 0)})\n"
+        )
+        src_dir = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ, PYTHONPATH=src_dir)
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", crash_script, str(log_dir), str(num_partitions)],
+            env=env,
+            timeout=20,
+            check=False,
+        )
+        assert child.returncode == 73, f"Expected subprocess exit 73, got {child.returncode}"
+
+        # 4. Reload cleanly from disk and assert exact conservation & zero lag
+        final_pipe = StreamingPipeline(
+            num_partitions=num_partitions,
+            storage_dir=log_dir,
+            db_path=db_path,
+        )
+        diag = final_pipe.diagnostics()
+        assert diag["warehouse_unique_events"] == workload["num_unique_events"]
+        assert diag["warehouse_total_amount_cents"] == workload["expected_total_amount_cents"]
+        assert diag["consumer_total_lag"] == 0
+        assert diag["dlq_total_records"] == workload["num_invalid"]
+        chaos_elapsed_sec = round(time.perf_counter() - t0, 4)
+
+        # 5. Columnar Parquet Micro-Batch Sink & Compression Audit across ZSTD, SNAPPY, UNCOMPRESSED
+        parquet_audit: Dict[str, Any] = {}
+        for codec in ("ZSTD", "SNAPPY", "UNCOMPRESSED"):
+            t_pq = time.perf_counter()
+            pq_file = pq_dir / f"core_events_{codec.lower()}.parquet"
+            manifest = final_pipe.warehouse.export_parquet_micro_batch(
+                output_path=pq_file,
+                compression=codec,
+            )
+            verified = final_pipe.warehouse.verify_parquet_manifest(Path(manifest["manifest_path"]))
+            parquet_audit[codec] = {
+                "export_elapsed_ms": round((time.perf_counter() - t_pq) * 1000.0, 3),
+                "row_count": manifest["row_count"],
+                "total_amount_cents": manifest["total_amount_cents"],
+                "raw_ndjson_bytes": manifest["raw_ndjson_bytes"],
+                "parquet_bytes": manifest["parquet_bytes"],
+                "compression_ratio_vs_ndjson": manifest["compression_ratio_vs_ndjson"],
+                "parquet_sha256": manifest["parquet_sha256"],
+                "manifest_verified": verified["verified"],
+            }
+
+        # 6. Transactional DLQ repair & replay audit
+        dlq_pipe = StreamingPipeline(num_partitions=2, max_out_of_orderness_ms=60_000)
+        dlq_pipe.ingest_raw_events(
+            [
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-dlq-anchor",
+                    "tenant_id": "t-dlq",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T10:10:00Z",
+                    "session_id": "s1",
+                    "amount_cents": 1000,
+                },
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-dlq-late",
+                    "tenant_id": "t-dlq",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T10:05:00Z",
+                    "session_id": "s2",
+                    "amount_cents": 2500,
+                },
+                {
+                    "schema_version": "1.0",
+                    "event_id": "evt-dlq-naive-ts",
+                    "tenant_id": "t-dlq",
+                    "event_type": "payment_captured",
+                    "event_ts": "2026-12-05T10:09:30",  # missing timezone -> INVALID_TIMESTAMP
+                    "session_id": "s3",
+                    "amount_cents": 1500,
+                },
+                "{malformed_json_unrepairable",
+            ]
+        )
+        dlq_pipe.process_next_micro_batch(max_records=10, commit_offsets=True)
+        replay_res = dlq_pipe.replay_dead_letters(
+            assume_utc_for_naive_ts=True,
+            allow_late_backfill=True,
+        )
+        assert dlq_pipe.warehouse.core_event_count() == 3
+        assert dlq_pipe.warehouse.total_amount_cents() == 5000
+        assert replay_res.repaired_and_replayed == 2
+        assert replay_res.unrepairable_skipped == 1
+
+        final_pipe.warehouse.conn.close()
+
+    return {
+        "audit": "real-time-data-platform-day08-parquet-dlq-chaos",
+        "environment": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "python_version": platform.python_version(),
+            "sql_engine": diag["sql_engine"],
+        },
+        "chaos_recovery": {
+            "seed": seed,
+            "unique_events": workload["num_unique_events"],
+            "duplicates_submitted": workload["num_duplicates"],
+            "invalid_submitted": workload["num_invalid"],
+            "valid_produced": ingest_summary.valid_produced,
+            "batches_committed": batches_committed,
+            "injected_before_offset_commit_crashes": injected_crashes,
+            "ledger_offset_recoveries": ledger_recoveries,
+            "idempotent_replay_recoveries": idempotent_replays,
+            "subprocess_sigkill_replace_boundary_exit_code": child.returncode,
+            "observed_unique_events": diag["warehouse_unique_events"],
+            "expected_total_amount_cents": workload["expected_total_amount_cents"],
+            "observed_total_amount_cents": diag["warehouse_total_amount_cents"],
+            "consumer_total_lag": diag["consumer_total_lag"],
+            "conservation_verified": True,
+            "elapsed_sec": chaos_elapsed_sec,
+        },
+        "parquet_compression_audit": parquet_audit,
+        "dlq_repair_replay_audit": {
+            "dlq_records_inspected": replay_res.dlq_records_inspected,
+            "repaired_and_replayed": replay_res.repaired_and_replayed,
+            "unrepairable_skipped": replay_res.unrepairable_skipped,
+            "warehouse_inserted": replay_res.warehouse_inserted,
+            "post_replay_unique_events": dlq_pipe.warehouse.core_event_count(),
+            "post_replay_total_amount_cents": dlq_pipe.warehouse.total_amount_cents(),
+        },
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rt-data-platform")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -308,9 +536,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     bench_p.add_argument("--seed", type=int, default=20261126)
     bench_p.add_argument("--output", type=Path, default=None)
 
+    chaos_p = sub.add_parser(
+        "chaos-audit",
+        help="Run disk-backed crash-recovery chaos suite, Parquet compression audit, and DLQ replay verification",
+    )
+    chaos_p.add_argument("--events", type=int, default=2000)
+    chaos_p.add_argument("--partitions", type=int, default=8)
+    chaos_p.add_argument("--batch-size", type=int, default=250)
+    chaos_p.add_argument("--seed", type=int, default=20261205)
+    chaos_p.add_argument("--output", type=Path, default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "demo":
         return run_demo()
+    if args.cmd == "chaos-audit":
+        report = run_parquet_and_chaos_audit(
+            num_unique_events=args.events,
+            num_partitions=args.partitions,
+            batch_size=args.batch_size,
+            seed=args.seed,
+        )
+        formatted = json.dumps(report, indent=2)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(formatted + "\n", encoding="utf-8")
+        print(formatted)
+        return 0
     if args.cmd == "benchmark":
         report = run_benchmark(
             num_unique_events=args.events,
