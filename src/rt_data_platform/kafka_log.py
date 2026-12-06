@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Mapping, Optional
 import zlib
 
@@ -83,6 +85,14 @@ class KafkaRecord:
         ).encode("utf-8")
         expected = zlib.crc32(canonical) & 0xFFFFFFFF
         return expected == self.crc32
+
+
+class OffsetCommitDurabilityError(OSError):
+    """The new snapshot is visible, but directory fsync failed.
+
+    Memory and the visible file contain the committed offsets. Durability across
+    power loss is uncertain; inspect/retry rather than assuming a rollback.
+    """
 
 
 class PartitionedTopicLog:
@@ -229,8 +239,16 @@ class PartitionedTopicLog:
         consumer_group: str,
         next_offsets: Mapping[int, int],
     ) -> None:
-        """Atomically advance committed next-offsets for a consumer group."""
-        group_map = self._committed_offsets.setdefault(consumer_group, {})
+        """Advance offsets atomically for this single-writer log instance.
+
+        Validate the whole candidate before changing state. For disk-backed logs,
+        fsync a sibling temporary file and atomically replace the snapshot before
+        publishing memory. Failures before replacement leave both states intact;
+        a directory-sync failure after replacement raises OffsetCommitDurabilityError
+        with the new offsets already visible. Concurrent writers are unsupported.
+        """
+        candidate = {group: dict(parts) for group, parts in self._committed_offsets.items()}
+        group_map = candidate.setdefault(consumer_group, {})
         for part, next_off in next_offsets.items():
             p = int(part)
             off = int(next_off)
@@ -242,10 +260,37 @@ class PartitionedTopicLog:
 
         offsets_path = self._offsets_path()
         if offsets_path is not None:
-            offsets_path.write_text(
-                json.dumps(self._committed_offsets, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=offsets_path.parent,
+                    prefix=offsets_path.name + ".", suffix=".tmp", delete=False,
+                ) as fh:
+                    temporary_path = Path(fh.name)
+                    json.dump(candidate, fh, indent=2, sort_keys=True)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(temporary_path, offsets_path)
+                temporary_path = None
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+
+            # Replacement is the commit point. Keep memory consistent even when
+            # the following directory sync cannot confirm power-loss durability.
+            self._committed_offsets = candidate
+            try:
+                directory_fd = os.open(offsets_path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError as exc:
+                raise OffsetCommitDurabilityError(
+                    "Offsets committed, but directory sync failed; durability is uncertain"
+                ) from exc
+        else:
+            self._committed_offsets = candidate
 
     def high_watermarks(self) -> Dict[int, int]:
         """Return total appended records per partition."""
