@@ -1,0 +1,68 @@
+{
+  "format_version": 1,
+  "benchmark": "cooperative-rebalance-simulation",
+  "environment": {
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.16",
+    "sql_engine": "duckdb"
+  },
+  "configuration": {
+    "events": 400,
+    "partitions": 4,
+    "initial_buffer": 40,
+    "drain_batch": 64,
+    "membership": [
+      "join-a",
+      "join-b",
+      "join-c",
+      "leave-b",
+      "leave-c"
+    ]
+  },
+  "verification": {
+    "warehouse_unique_events": 400,
+    "total_amount_cents": 80200,
+    "expected_amount_cents": 80200,
+    "consumer_lag_after_restart": 0,
+    "stale_commit_rejected": true,
+    "sql_batches": 10
+  },
+  "revocations": [
+    {
+      "member": "a",
+      "generation": 1,
+      "revoked": [
+        2,
+        3
+      ],
+      "records_flushed": 20
+    },
+    {
+      "member": "b",
+      "generation": 2,
+      "revoked": [
+        3
+      ],
+      "records_flushed": 20
+    },
+    {
+      "member": "b",
+      "generation": 3,
+      "revoked": [
+        2
+      ],
+      "records_flushed": 20
+    },
+    {
+      "member": "c",
+      "generation": 4,
+      "revoked": [
+        2,
+        3
+      ],
+      "records_flushed": 0
+    }
+  ],
+  "scope": "single in-process coordinator, disk-backed log and local SQL; no real Kafka, distributed coordination or production capacity claim",
+  "elapsed_seconds": 0.404015
+}

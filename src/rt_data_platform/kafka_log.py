@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 import zlib
 
 
@@ -208,18 +208,28 @@ class PartitionedTopicLog:
         self,
         consumer_group: str,
         max_records: int = 500,
+        partitions: Optional[Sequence[int]] = None,
     ) -> List[KafkaRecord]:
-        """Fetch up to max_records uncommitted records round-robin across partitions."""
+        """Fetch uncommitted records round-robin within the selected partitions.
+
+        Partition filtering alone is not ownership fencing; grouped consumers use
+        ConsumerGroupSimulator to validate their current assignment lease.
+        """
+        selected = tuple(range(self.num_partitions)) if partitions is None else tuple(partitions)
+        if any(type(p) is not int or not 0 <= p < self.num_partitions for p in selected):
+            raise ValueError("Invalid partition selection")
+        if len(set(selected)) != len(selected):
+            raise ValueError("Duplicate partition selection")
         if max_records <= 0:
             return []
         cursors = {
-            p: self.committed_offset(consumer_group, p) for p in range(self.num_partitions)
+            p: self.committed_offset(consumer_group, p) for p in selected
         }
         batch: List[KafkaRecord] = []
         made_progress = True
         while len(batch) < max_records and made_progress:
             made_progress = False
-            for p in range(self.num_partitions):
+            for p in selected:
                 idx = cursors[p]
                 if idx < len(self._partitions[p]):
                     rec = self._partitions[p][idx]

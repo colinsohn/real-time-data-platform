@@ -132,3 +132,42 @@ Measured on Apple Silicon (`arm64`, Python 3.13.2, DuckDB, `seed = 20261205`) ac
   - `SNAPPY`: `77,471` bytes (**`12.07x`** compression vs. NDJSON, `103.2 ms`)
   - `UNCOMPRESSED`: `204,178` bytes (**`4.58x`** columnar layout savings vs. NDJSON, `102.1 ms`)
 - **Transactional DLQ Repair & Replay (`replay_dead_letters`)**: Replays eligible `LATE_EVENT_BEYOND_WATERMARK` and repairable `INVALID_TIMESTAMP` records via out-of-band `events.dlq.replay.v1` backfill with `event_id` deduplication, safely skips unrepairable `MALFORMED_JSON`, and never advances or skips unconsumed `events.raw.v1` consumer offsets.
+
+## Cooperative consumer-group handoff simulation
+
+`ConsumerGroupSimulator` (`src/rt_data_platform/consumer_group.py`) assigns every
+partition to one member, balances counts within one partition, and retains existing
+ownership where possible. Joining/leaving first invokes synchronous pre-revocation
+hooks on the old owner, then publishes the new assignment generation. Hooks receive
+an old `AssignmentLease` and the revoked partition tuple so buffered warehouse work
+can be flushed and offsets committed before transfer. Every membership change
+invalidates old leases, including leases for retained partitions: refresh with
+`assignment(member_id)` before the next poll/commit.
+
+`poll(lease)` filters to owned partitions; `commit_offsets(lease, offsets)` rejects
+stale generations, leases from another coordinator instance, and unowned partitions.
+Hooks can commit with their old lease while polling/membership changes are paused.
+A hook exception preserves old membership/generation, but already-persisted flushes
+cannot be rolled back; hooks must be safe to retry. Hooks run synchronously under
+the coordinator lock and must not wait for another thread needing that coordinator.
+
+Reproduce the disk-log/SQL handoff audit:
+
+```sh
+PYTHONPATH=.:src python -B scripts/rebalance_demo.py --events 400 --output /tmp/rebalance_audit.json
+```
+
+The command uses a fresh temporary log/database, exercises three joins and two
+leaves with buffered records, rejects a stale-owner commit, drains remaining work,
+and verifies row/cents conservation plus zero lag after restarting the log. Output
+files must be new; the measured local result is separately scoped in
+[`reports/rebalance_smoke.json`](reports/rebalance_smoke.json).
+
+This is a single in-process coordinator simulation. All participating consumers
+must use the same live instance; direct topic access bypasses its fencing. Membership
+is not persisted, and simultaneous independent coordinators are not coordinated.
+It does not implement Kafka's wire protocol, broker membership/failure detection,
+asynchronous two-round rebalance protocol, distributed consensus, or fencing of
+external warehouse/side effects. Real broker/container integration remains a
+separate roadmap milestone. Topic offset durability retains its single-writer
+filesystem limits; this change does not strengthen append-log durability.
