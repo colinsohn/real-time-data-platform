@@ -31,7 +31,7 @@ jobs:
           python -m pip install -e .
 
       - name: Run syntax and bytecode check
-        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py tests/*.py
+        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py scripts/rebalance_demo.py tests/*.py
 
       - name: Run unit and integration test suite
         run: |
@@ -47,3 +47,6 @@ jobs:
         run: |
           python -B -m rt_data_platform.cli benchmark --events 5000 --partitions 8 --output /tmp/ci_benchmark.json >/dev/null
           python -B benchmark.py --events 5000 --batch-size 1000 >/dev/null
+
+      - name: Verify disk-backed cooperative handoff simulation
+        run: PYTHONPATH=.:src python -B scripts/rebalance_demo.py --events 400 --output /tmp/rebalance_smoke.json
