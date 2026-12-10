@@ -31,7 +31,7 @@ jobs:
           python -m pip install -e .
 
       - name: Run syntax and bytecode check
-        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py scripts/rebalance_demo.py tests/*.py
+        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py scripts/rebalance_demo.py scripts/warehouse_atomicity_audit.py tests/*.py
 
       - name: Run unit and integration test suite
         run: |
@@ -53,3 +53,6 @@ jobs:
 
       - name: Verify flow-control backpressure and SQL data-quality gates
         run: PYTHONPATH=.:src python -B -m rt_data_platform.cli flow-dq-audit --output /tmp/flow_dq_audit.json >/dev/null
+
+      - name: Verify transactional warehouse rollback and retry audit
+        run: PYTHONPATH=.:src python -B scripts/warehouse_atomicity_audit.py --output /tmp/warehouse_atomicity_audit.json

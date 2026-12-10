@@ -24,6 +24,10 @@ except ImportError:  # pragma: no cover
     HAS_DUCKDB = False
 
 
+class WarehouseTransactionStateError(RuntimeError):
+    """Rollback could not be confirmed; reopen and reconcile before more work."""
+
+
 @dataclass(frozen=True)
 class BatchLoadResult:
     """Metrics returned from loading and deduplicating a single Kafka micro-batch."""
@@ -191,6 +195,7 @@ class SQLWarehouseLoader:
         else:
             target = str(db_path) if db_path is not None else ":memory:"
             self.conn = sqlite3.connect(target)
+        self._transaction_broken = False
         self._init_schema()
 
     @property
@@ -289,6 +294,55 @@ class SQLWarehouseLoader:
         )
 
     def load_micro_batch(
+        self,
+        batch_id: str,
+        records: Sequence[KafkaRecord],
+        late_events_dropped: int = 0,
+        next_offsets_override: Optional[Dict[int, int]] = None,
+        record_offsets: bool = True,
+        quality_gate: Optional[DataQualityGate] = None,
+    ) -> BatchLoadResult:
+        """Commit staging, quality audit, core/mart, checkpoint and ledger together.
+
+        The loader owns this transaction; an existing caller transaction is
+        rejected before BEGIN or any rollback handler is installed. A blocked
+        quality gate commits only its audit/cleanup and does not advance offsets.
+        Kafka/log offsets remain a separate post-SQL commit, recovered by ledger.
+        """
+        if self._transaction_broken:
+            raise WarehouseTransactionStateError("Reopen the warehouse and reconcile its ledger before retrying")
+        # DuckDB has no Python in_transaction property. Two separate autocommit
+        # statements have different transaction IDs; a caller-owned transaction
+        # retains the same ID. Detect it before nested BEGIN can abort it.
+        if self.use_duckdb:
+            first = self.conn.execute("SELECT txid_current()").fetchone()[0]
+            second = self.conn.execute("SELECT txid_current()").fetchone()[0]
+            caller_transaction = first == second
+        else:
+            caller_transaction = self.conn.in_transaction
+        if caller_transaction:
+            raise RuntimeError("load_micro_batch requires an idle, exclusively owned connection")
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            result = self._load_micro_batch_in_transaction(
+                batch_id, records, late_events_dropped, next_offsets_override,
+                record_offsets, quality_gate,
+            )
+            self.conn.execute("COMMIT")
+            return result
+        except BaseException as error:
+            try:
+                self.conn.execute("ROLLBACK")
+            except Exception:
+                # E.g. COMMIT succeeded but its acknowledgement was lost. Never
+                # claim rollback or keep processing an uncertain connection.
+                self._transaction_broken = True
+                raise WarehouseTransactionStateError(
+                    "Warehouse transaction outcome uncertain; close/reopen and reconcile the ledger"
+                ) from error
+            raise
+
+    def _load_micro_batch_in_transaction(
         self,
         batch_id: str,
         records: Sequence[KafkaRecord],
@@ -414,8 +468,6 @@ class SQLWarehouseLoader:
             )
             if dq_report.blocked_promotion:
                 self.conn.execute("DELETE FROM stg_telemetry_events WHERE batch_id = ?", (batch_id,))
-                if not self.use_duckdb:
-                    self.conn.commit()
                 return BatchLoadResult(
                     batch_id=batch_id,
                     records_received=len(records),
@@ -517,9 +569,6 @@ class SQLWarehouseLoader:
                 committed_at,
             ),
         )
-        if not self.use_duckdb:
-            self.conn.commit()
-
         return BatchLoadResult(
             batch_id=batch_id,
             records_received=len(records),

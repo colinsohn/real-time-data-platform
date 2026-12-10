@@ -1,0 +1,35 @@
+{
+  "format_version": 1,
+  "audit": "warehouse-micro-batch-atomicity",
+  "events": 200,
+  "environment": {
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "python": "3.12.16",
+    "sqlite": "3.53.1"
+  },
+  "engines": [
+    {
+      "engine": "duckdb",
+      "seed_rows": 100,
+      "rows_after_failed_batch": 100,
+      "rollback_survived_reopen": true,
+      "unique_rows_after_retry": 200,
+      "amount_cents_after_retry": 24600,
+      "idempotent_replay": true,
+      "ledger_next_offset": 200,
+      "elapsed_seconds": 0.512682
+    },
+    {
+      "engine": "sqlite3",
+      "seed_rows": 100,
+      "rows_after_failed_batch": 100,
+      "rollback_survived_reopen": true,
+      "unique_rows_after_retry": 200,
+      "amount_cents_after_retry": 24600,
+      "idempotent_replay": true,
+      "ledger_next_offset": 200,
+      "elapsed_seconds": 0.011796
+    }
+  ],
+  "scope": "synthetic local failure/reopen/retry correctness audit, not production throughput or Kafka/SQL distributed atomicity"
+}

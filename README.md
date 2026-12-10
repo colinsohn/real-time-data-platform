@@ -183,3 +183,39 @@ filesystem limits; this change does not strengthen append-log durability.
 - **Bounded Prefetch Hysteresis & AIMD Lag Backpressure**: `BoundedPrefetchQueue` enforces hard record and UTF-8 byte caps with high-water (`0.80`) / low-water (`0.40`) pause/resume hysteresis to prevent oscillation, while `LagDrivenBackpressureController` adapts consumer batch sizes via AIMD against an exponential moving average of warehouse commit latency and transitions cleanly across `NORMAL`, `THROTTLED`, and `SHED_LOAD`.
 - **Fail-Closed SQL Staging Quality & Drift Gates (`src/rt_data_platform/data_quality.py`)**: `DataQualityGate` executes SQL assertions directly against `stg_telemetry_events` and historical `core_telemetry_events` (compatible with both DuckDB and SQLite) before promoting a micro-batch — checking non-empty keys, monetary bounds, allowed event types, intra/cross-batch duplicate ratio, `p95` latency SLA, and statistical z-score drift on batch mean `amount_cents` and `latency_ms`. Any failing `BLOCKING` assertion logs the full check breakdown to `dq_audit_log`, drops the rejected staging batch without mutating `core_telemetry_events` / `mart_tenant_hourly_metrics` / `batch_commit_ledger`, and **withholds Kafka consumer offset commits** so anomalous batches are never silently skipped or promoted.
 - **Measured Audit (`python -B -m rt_data_platform.cli flow-dq-audit`)**: On Apple Silicon (`arm64`, Python 3.13.2, DuckDB, `seed = 20261209`, `1,192.97 ms`), `tenant-noisy` had `70/100` burst events throttled while all four well-behaved tenants had `0` throttles (`80/80` admitted); `BoundedPrefetchQueue` capped at `40/40` records (`13,358` bytes) with `1` pause and `1` resume transition; and the SQL `DataQualityGate` promoted `110` healthy baseline events (`216,141` cents) before blocking a `30`-event anomalous drift batch (`latency_p95_sla`, `amount_mean_drift_zscore`, `latency_mean_drift_zscore`) with `0` corrupted rows promoted and `30` uncommitted lag preserved.
+
+## Atomic warehouse batches and uncertain commit outcomes
+
+`SQLWarehouseLoader.load_micro_batch` now owns an explicit SQL transaction covering
+staging, quality-audit writes, core promotion, hourly-mart refresh and the batch
+checkpoint ledger, on both DuckDB and SQLite. Before SQL commit, an error rolls
+back the entire candidate; existing rows and ledger state remain unchanged.
+A quality-blocked batch commits its rejection audit and staging cleanup only,
+returning no next offsets. The log offset file is still committed **after** SQL;
+ledger reconciliation/idempotent replay handle that separate boundary.
+
+The loader requires an idle, exclusively owned connection. Caller-managed or
+nested transactions are rejected before starting a batch; they are not silently
+committed or rolled back. DuckDB's transaction-ID probe was verified against the
+pinned engine; its documented [`txid_current()`](https://duckdb.org/docs/1.4/sql/functions/utility.html)
+identifies the current transaction. Do not share the connection with concurrent
+callers, and do not issue transaction-control statements from quality callbacks.
+
+If a SQL error can be rolled back, the same loader may retry. If rollback cannot
+be confirmed—for example, commit succeeded but its acknowledgement was lost—the
+loader raises `WarehouseTransactionStateError` and rejects further batches. Close
+it, create a fresh loader, inspect/reconcile the ledger and retry idempotently.
+An exception in this case does **not** imply that the batch was rolled back.
+This is a local SQL guarantee, not a distributed SQL/Kafka transaction or fencing
+of external side effects.
+
+```sh
+PYTHONPATH=.:src python -B scripts/warehouse_atomicity_audit.py --events 200 --output /tmp/warehouse_atomicity.json
+```
+
+The command uses fresh temporary DuckDB/SQLite files, injects a ledger-write
+failure after promotion, verifies rollback after reopening, then checks retry,
+replay and row/cents conservation. Output must be new. The measured result is in
+[`reports/warehouse_atomicity_audit.json`](reports/warehouse_atomicity_audit.json).
+The unit suite additionally exercises real process exits before ledger commit,
+failure boundaries, caller-owned transactions and lost commit acknowledgements.
