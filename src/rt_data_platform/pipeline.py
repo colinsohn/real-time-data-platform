@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .contract import DeadLetterRecord, validate_raw_event
+from .data_quality import DataQualityGate
+from .flow_control import TenantRateLimiter
 from .kafka_log import KafkaRecord, PartitionedTopicLog
 from .warehouse import BatchLoadResult, BigQueryCompiler, SQLWarehouseLoader
 
@@ -145,6 +147,19 @@ class IngestionSummary:
 
 
 @dataclass(frozen=True)
+class ThrottledIngestionSummary:
+    """Result of rate-limited ingestion preserving rejected payloads for caller retry."""
+
+    total_submitted: int
+    valid_produced: int
+    dead_letter_produced: int
+    rate_limited_rejected: int
+    rejected_by_tenant: Dict[str, int]
+    max_retry_after_sec: float
+    rate_limited_payloads: Tuple[Any, ...]
+
+
+@dataclass(frozen=True)
 class DeadLetterReplayResult:
     """Summary of transactional dead-letter repair and warehouse backfill replay."""
 
@@ -170,10 +185,14 @@ class StreamingPipeline:
         gcp_project: str = "portfolio-analytics-prod",
         bq_dataset: str = "realtime_telemetry",
         max_out_of_orderness_ms: Optional[int] = None,
+        rate_limiter: Optional[TenantRateLimiter] = None,
+        quality_gate: Optional[DataQualityGate] = None,
     ) -> None:
         self.num_partitions = num_partitions
         self.consumer_group = consumer_group
         self.max_out_of_orderness_ms = max_out_of_orderness_ms
+        self.rate_limiter = rate_limiter
+        self.quality_gate = quality_gate
         self.watermark_tracker: Optional[PartitionWatermarkTracker] = (
             PartitionWatermarkTracker(
                 num_partitions=num_partitions,
@@ -226,11 +245,69 @@ class StreamingPipeline:
             dead_letter_produced=dlq_count,
         )
 
+    def ingest_raw_events_throttled(
+        self,
+        payloads: Sequence[Union[str, bytes, Mapping[str, Any]]],
+        rate_limiter: Optional[TenantRateLimiter] = None,
+        ingested_at_ms: Optional[int] = None,
+    ) -> ThrottledIngestionSummary:
+        """Validate and produce events while enforcing per-tenant + global token-bucket backpressure.
+
+        Rate-limited valid events are returned explicitly in `rate_limited_payloads` for client
+        backoff/retry rather than dropped or misrouted into the schema dead-letter queue.
+        """
+        limiter = rate_limiter or self.rate_limiter
+        if limiter is None:
+            raise ValueError("rate_limiter must be configured on StreamingPipeline or passed explicitly")
+
+        valid_count = 0
+        dlq_count = 0
+        rejected_payloads: List[Any] = []
+        rejected_by_tenant: Dict[str, int] = {}
+        max_retry_after = 0.0
+
+        for item in payloads:
+            event, dlq = validate_raw_event(item, ingested_at_ms=ingested_at_ms)
+            if event is not None:
+                decision = limiter.try_acquire(event.tenant_id, tokens=1.0)
+                if not decision.allowed:
+                    rejected_payloads.append(item)
+                    rejected_by_tenant[event.tenant_id] = (
+                        rejected_by_tenant.get(event.tenant_id, 0) + 1
+                    )
+                    if decision.retry_after_sec > max_retry_after:
+                        max_retry_after = decision.retry_after_sec
+                    continue
+                self.raw_topic.produce(
+                    key=event.tenant_id,
+                    value=event.to_dict(),
+                    timestamp_ms=event.event_ts_ms,
+                )
+                valid_count += 1
+            elif dlq is not None:
+                self.dlq_topic.produce(
+                    key=dlq.reason_code,
+                    value=dlq.to_dict(),
+                    timestamp_ms=dlq.ingested_at_ms,
+                )
+                dlq_count += 1
+
+        return ThrottledIngestionSummary(
+            total_submitted=len(payloads),
+            valid_produced=valid_count,
+            dead_letter_produced=dlq_count,
+            rate_limited_rejected=len(rejected_payloads),
+            rejected_by_tenant=dict(sorted(rejected_by_tenant.items())),
+            max_retry_after_sec=round(max_retry_after, 6),
+            rate_limited_payloads=tuple(rejected_payloads),
+        )
+
     def process_next_micro_batch(
         self,
         max_records: int = 500,
         commit_offsets: bool = True,
         batch_id: Optional[str] = None,
+        quality_gate: Optional[DataQualityGate] = None,
     ) -> BatchLoadResult:
         """Poll uncommitted records, enforce watermarks if configured, deduplicate & load into SQL, and commit offsets.
 
@@ -275,13 +352,15 @@ class StreamingPipeline:
                     continue
             on_time_records.append(rec)
 
+        active_gate = quality_gate if quality_gate is not None else self.quality_gate
         result = self.warehouse.load_micro_batch(
             batch_id=batch_id,
             records=on_time_records,
             late_events_dropped=late_dropped,
             next_offsets_override=all_polled_offsets,
+            quality_gate=active_gate,
         )
-        if commit_offsets and result.next_offsets:
+        if commit_offsets and result.next_offsets and not result.quality_blocked:
             self.raw_topic.commit_offsets(
                 consumer_group=self.consumer_group,
                 next_offsets=result.next_offsets,

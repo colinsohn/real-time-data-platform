@@ -50,3 +50,6 @@ jobs:
 
       - name: Verify disk-backed cooperative handoff simulation
         run: PYTHONPATH=.:src python -B scripts/rebalance_demo.py --events 400 --output /tmp/rebalance_smoke.json
+
+      - name: Verify flow-control backpressure and SQL data-quality gates
+        run: PYTHONPATH=.:src python -B -m rt_data_platform.cli flow-dq-audit --output /tmp/flow_dq_audit.json >/dev/null

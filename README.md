@@ -45,6 +45,9 @@ python -B -m rt_data_platform.cli benchmark --output reports/benchmark_day01.jso
 
 # 5. Run the disk-backed crash-recovery chaos suite, Parquet compression audit & DLQ replay audit
 python -B -m rt_data_platform.cli chaos-audit --output reports/parquet_and_chaos_day08.json
+
+# 6. Run the multi-tenant flow-control, bounded prefetch & SQL data-quality gate audit
+python -B -m rt_data_platform.cli flow-dq-audit --output reports/flow_control_and_dq_day10_11.json
 ```
 
 ---
@@ -171,3 +174,12 @@ asynchronous two-round rebalance protocol, distributed consensus, or fencing of
 external warehouse/side effects. Real broker/container integration remains a
 separate roadmap milestone. Topic offset durability retains its single-writer
 filesystem limits; this change does not strengthen append-log durability.
+
+---
+
+## Multi-Tenant Flow Control, Bounded Prefetch & Fail-Closed SQL Data Quality Gates ([`reports/flow_control_and_dq_day10_11.json`](reports/flow_control_and_dq_day10_11.json))
+
+- **Two-Tier Atomic Rate Limiting (`src/rt_data_platform/flow_control.py`)**: `TenantRateLimiter` enforces both a global cluster token bucket and per-tenant token buckets atomically (never consuming global tokens when a noisy tenant is rejected, and never consuming a tenant's tokens when the global bucket rejects). `StreamingPipeline.ingest_raw_events_throttled()` returns rejected valid payloads explicitly in `rate_limited_payloads` with `retry_after_sec` rather than dropping them or polluting `events.dlq.v1`.
+- **Bounded Prefetch Hysteresis & AIMD Lag Backpressure**: `BoundedPrefetchQueue` enforces hard record and UTF-8 byte caps with high-water (`0.80`) / low-water (`0.40`) pause/resume hysteresis to prevent oscillation, while `LagDrivenBackpressureController` adapts consumer batch sizes via AIMD against an exponential moving average of warehouse commit latency and transitions cleanly across `NORMAL`, `THROTTLED`, and `SHED_LOAD`.
+- **Fail-Closed SQL Staging Quality & Drift Gates (`src/rt_data_platform/data_quality.py`)**: `DataQualityGate` executes SQL assertions directly against `stg_telemetry_events` and historical `core_telemetry_events` (compatible with both DuckDB and SQLite) before promoting a micro-batch — checking non-empty keys, monetary bounds, allowed event types, intra/cross-batch duplicate ratio, `p95` latency SLA, and statistical z-score drift on batch mean `amount_cents` and `latency_ms`. Any failing `BLOCKING` assertion logs the full check breakdown to `dq_audit_log`, drops the rejected staging batch without mutating `core_telemetry_events` / `mart_tenant_hourly_metrics` / `batch_commit_ledger`, and **withholds Kafka consumer offset commits** so anomalous batches are never silently skipped or promoted.
+- **Measured Audit (`python -B -m rt_data_platform.cli flow-dq-audit`)**: On Apple Silicon (`arm64`, Python 3.13.2, DuckDB, `seed = 20261209`, `1,192.97 ms`), `tenant-noisy` had `70/100` burst events throttled while all four well-behaved tenants had `0` throttles (`80/80` admitted); `BoundedPrefetchQueue` capped at `40/40` records (`13,358` bytes) with `1` pause and `1` resume transition; and the SQL `DataQualityGate` promoted `110` healthy baseline events (`216,141` cents) before blocking a `30`-event anomalous drift batch (`latency_p95_sla`, `amount_mean_drift_zscore`, `latency_mean_drift_zscore`) with `0` corrupted rows promoted and `30` uncommitted lag preserved.

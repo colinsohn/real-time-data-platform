@@ -1,0 +1,104 @@
+{
+  "audit": "real-time-data-platform-day10-11-flow-control-and-dq",
+  "environment": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python_version": "3.13.2",
+    "sql_engine": "duckdb"
+  },
+  "elapsed_ms": 1192.973,
+  "noisy_neighbor_isolation": {
+    "total_submitted": 180,
+    "valid_produced": 110,
+    "rate_limited_rejected": 70,
+    "rejected_by_tenant": {
+      "tenant-noisy": 70
+    },
+    "good_tenants_zero_throttles": true,
+    "limiter_metrics": {
+      "global_rate_per_sec": 500.0,
+      "global_burst": 200.0,
+      "per_tenant_rate_per_sec": 50.0,
+      "per_tenant_burst": 30.0,
+      "global_tokens_available": 90.0,
+      "global_throttled_count": 0,
+      "allowed_by_tenant": {
+        "tenant-good-1": 20,
+        "tenant-good-2": 20,
+        "tenant-good-3": 20,
+        "tenant-good-4": 20,
+        "tenant-noisy": 30
+      },
+      "throttled_by_tenant": {
+        "tenant-noisy": 70
+      }
+    }
+  },
+  "bounded_prefetch_hysteresis": {
+    "max_records": 40,
+    "max_bytes": 65536,
+    "current_records": 12,
+    "current_bytes": 4008,
+    "fill_ratio": 0.3,
+    "is_paused": false,
+    "peak_records": 40,
+    "peak_bytes": 13358,
+    "enqueued_total": 40,
+    "dequeued_total": 28,
+    "backpressure_rejects": 70,
+    "pause_transitions": 1,
+    "resume_transitions": 1
+  },
+  "lag_backpressure_transitions": {
+    "normal": {
+      "state": "NORMAL",
+      "recommended_batch_size": 50,
+      "producer_rate_multiplier": 1.0,
+      "pause_prefetch": false,
+      "ema_commit_latency_ms": 40.0,
+      "total_lag": 20,
+      "max_partition_lag": 10,
+      "reason": "healthy(total_lag=20, ema_ms=40.0)"
+    },
+    "throttled": {
+      "state": "THROTTLED",
+      "recommended_batch_size": 50,
+      "producer_rate_multiplier": 0.6,
+      "pause_prefetch": true,
+      "ema_commit_latency_ms": 82.0,
+      "total_lag": 100,
+      "max_partition_lag": 60,
+      "reason": "elevated_pressure(total_lag=100, ema_ms=82.0, prefetch_paused=True)"
+    },
+    "shed_load": {
+      "state": "SHED_LOAD",
+      "recommended_batch_size": 30,
+      "producer_rate_multiplier": 0.25,
+      "pause_prefetch": true,
+      "ema_commit_latency_ms": 135.4,
+      "total_lag": 270,
+      "max_partition_lag": 150,
+      "reason": "critical_backpressure(total_lag=270, ema_ms=135.4, prefetch_paused=True)"
+    }
+  },
+  "sql_data_quality_gate": {
+    "baseline_batch_passed": true,
+    "baseline_rows_promoted": 110,
+    "baseline_amount_cents": 216141,
+    "baseline_offsets": {
+      "0": 40,
+      "2": 50,
+      "3": 20
+    },
+    "anomalous_batch_blocked": true,
+    "anomalous_failed_checks": [
+      "latency_p95_sla",
+      "amount_mean_drift_zscore",
+      "latency_mean_drift_zscore"
+    ],
+    "core_rows_unchanged_after_block": true,
+    "core_cents_unchanged_after_block": true,
+    "uncommitted_lag_preserved_after_block": 30,
+    "dq_audit_log_entries": 2
+  }
+}

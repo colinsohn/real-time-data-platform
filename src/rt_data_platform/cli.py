@@ -16,6 +16,12 @@ import tempfile
 import time
 from typing import Any, Dict, List, Sequence
 
+from .data_quality import DataQualityGate, QualityPolicy
+from .flow_control import (
+    BoundedPrefetchQueue,
+    LagDrivenBackpressureController,
+    TenantRateLimiter,
+)
 from .pipeline import StreamingPipeline
 
 
@@ -521,6 +527,201 @@ def run_parquet_and_chaos_audit(
     }
 
 
+def run_flow_control_and_dq_audit(seed: int = 20261209) -> Dict[str, Any]:
+    """Run reproducible Day 10-11 audit: multi-tenant rate limiting, bounded prefetch hysteresis,
+    AIMD lag backpressure, and fail-closed SQL data quality + drift promotion gates."""
+    rng = random.Random(seed)
+    clock_now = [0.0]
+
+    def fake_clock() -> float:
+        return clock_now[0]
+
+    limiter = TenantRateLimiter(
+        global_rate_per_sec=500.0,
+        global_burst=200.0,
+        per_tenant_rate_per_sec=50.0,
+        per_tenant_burst=30.0,
+        clock=fake_clock,
+    )
+    gate = DataQualityGate(
+        QualityPolicy(
+            max_duplicate_ratio=0.50,
+            max_single_amount_cents=500_000,
+            max_latency_p95_ms=500.0,
+            min_batch_rows_for_drift=20,
+            min_baseline_rows_for_drift=60,
+            max_amount_mean_zscore=4.0,
+            max_latency_mean_zscore=4.0,
+        )
+    )
+    pipeline = StreamingPipeline(
+        num_partitions=4,
+        rate_limiter=limiter,
+        quality_gate=gate,
+    )
+
+    # 1. Noisy-neighbor isolation test: tenant-noisy sends 100 events in one instant while
+    #    4 well-behaved tenants send 20 events each.
+    burst_payloads: List[Dict[str, Any]] = []
+    base_ts = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+    seq = 0
+    for i in range(100):
+        seq += 1
+        burst_payloads.append(
+            {
+                "schema_version": "1.0",
+                "event_id": f"evt-fc-{seq:05d}",
+                "tenant_id": "tenant-noisy",
+                "event_type": "payment_captured",
+                "event_ts": (base_ts + timedelta(seconds=seq)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "session_id": f"sess-noisy-{i % 10}",
+                "amount_cents": rng.randint(1500, 2500),
+                "latency_ms": round(rng.uniform(12.0, 28.0), 3),
+                "attributes": {"tier": "standard"},
+            }
+        )
+    for t_idx in range(1, 5):
+        for i in range(20):
+            seq += 1
+            burst_payloads.append(
+                {
+                    "schema_version": "1.0",
+                    "event_id": f"evt-fc-{seq:05d}",
+                    "tenant_id": f"tenant-good-{t_idx}",
+                    "event_type": "payment_captured",
+                    "event_ts": (base_ts + timedelta(seconds=seq)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "session_id": f"sess-g{t_idx}-{i % 5}",
+                    "amount_cents": rng.randint(1500, 2500),
+                    "latency_ms": round(rng.uniform(12.0, 28.0), 3),
+                    "attributes": {"tier": "enterprise"},
+                }
+            )
+
+    t0 = time.perf_counter()
+    throttled = pipeline.ingest_raw_events_throttled(burst_payloads, ingested_at_ms=1796817600000)
+    assert throttled.valid_produced == 110  # 30 noisy + 80 good
+    assert throttled.rate_limited_rejected == 70
+    assert throttled.rejected_by_tenant == {"tenant-noisy": 70}
+
+    # 2. Bounded prefetch queue hysteresis & AIMD backpressure sweep
+    prefetch = BoundedPrefetchQueue(
+        max_records=40,
+        max_bytes=64 * 1024,
+        high_water_ratio=0.80,
+        low_water_ratio=0.40,
+    )
+    controller = LagDrivenBackpressureController(
+        min_batch_size=25,
+        max_batch_size=200,
+        initial_batch_size=50,
+        target_commit_latency_ms=100.0,
+        lag_high_watermark=80,
+        lag_critical_watermark=200,
+    )
+    polled_preview = pipeline.raw_topic.poll_uncommitted(
+        consumer_group="cg-prefetch-audit", max_records=110
+    )
+    enqueued = 0
+    rejected_bp = 0
+    for rec in polled_preview:
+        if prefetch.try_enqueue(rec):
+            enqueued += 1
+        else:
+            rejected_bp += 1
+    assert enqueued == 40
+    assert rejected_bp == 70
+    assert prefetch.is_paused is True
+    drained = prefetch.dequeue_batch(max_items=28)
+    assert len(drained) == 28
+    assert prefetch.is_paused is False
+
+    normal_action = controller.evaluate({0: 10, 1: 10}, observed_commit_latency_ms=40.0, prefetch_paused=False)
+    throttled_action = controller.evaluate({0: 60, 1: 40}, observed_commit_latency_ms=180.0, prefetch_paused=True)
+    shed_action = controller.evaluate({0: 150, 1: 120}, observed_commit_latency_ms=260.0, prefetch_paused=True)
+    assert normal_action.state == "NORMAL"
+    assert throttled_action.state == "THROTTLED"
+    assert shed_action.state == "SHED_LOAD"
+
+    # 3. Promote healthy baseline batch through SQL Data Quality Gate
+    baseline_res = pipeline.process_next_micro_batch(max_records=110, commit_offsets=True, batch_id="dq-baseline-01")
+    assert baseline_res.quality_passed is True
+    assert baseline_res.quality_blocked is False
+    assert baseline_res.new_unique_events_inserted == 110
+    baseline_cents = pipeline.warehouse.total_amount_cents()
+    baseline_offsets = dict(baseline_res.next_offsets)
+
+    # 4. Inject anomalous 10x amount-drift + latency-spike batch and verify fail-closed block
+    anomalous_batch: List[Dict[str, Any]] = []
+    for i in range(30):
+        seq += 1
+        anomalous_batch.append(
+            {
+                "schema_version": "1.0",
+                "event_id": f"evt-anom-{seq:05d}",
+                "tenant_id": "tenant-good-1",
+                "event_type": "payment_captured",
+                "event_ts": (base_ts + timedelta(seconds=500 + i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "session_id": f"sess-anom-{i}",
+                "amount_cents": 25_000,  # ~12.5x normal baseline (~2000 cents)
+                "latency_ms": 850.0,     # breaches 500ms p95 SLA and latency drift z-score
+                "attributes": {"tier": "enterprise"},
+            }
+        )
+    pipeline.ingest_raw_events(anomalous_batch, ingested_at_ms=1796817900000)
+    blocked_res = pipeline.process_next_micro_batch(max_records=50, commit_offsets=True, batch_id="dq-anomalous-02")
+    assert blocked_res.quality_blocked is True
+    assert blocked_res.quality_passed is False
+    assert blocked_res.new_unique_events_inserted == 0
+    assert pipeline.warehouse.core_event_count() == 110
+    assert pipeline.warehouse.total_amount_cents() == baseline_cents
+    # Verify Kafka offsets did NOT advance past baseline
+    diag_after_block = pipeline.diagnostics()
+    assert diag_after_block["consumer_total_lag"] == 30
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    failed_check_names = [
+        c["name"] for c in (blocked_res.quality_report or {}).get("checks", []) if not c["passed"]
+    ]
+    return {
+        "audit": "real-time-data-platform-day10-11-flow-control-and-dq",
+        "environment": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "python_version": platform.python_version(),
+            "sql_engine": diag_after_block["sql_engine"],
+        },
+        "elapsed_ms": elapsed_ms,
+        "noisy_neighbor_isolation": {
+            "total_submitted": throttled.total_submitted,
+            "valid_produced": throttled.valid_produced,
+            "rate_limited_rejected": throttled.rate_limited_rejected,
+            "rejected_by_tenant": throttled.rejected_by_tenant,
+            "good_tenants_zero_throttles": all(
+                f"tenant-good-{i}" not in throttled.rejected_by_tenant for i in range(1, 5)
+            ),
+            "limiter_metrics": limiter.metrics(),
+        },
+        "bounded_prefetch_hysteresis": prefetch.metrics(),
+        "lag_backpressure_transitions": {
+            "normal": normal_action.__dict__,
+            "throttled": throttled_action.__dict__,
+            "shed_load": shed_action.__dict__,
+        },
+        "sql_data_quality_gate": {
+            "baseline_batch_passed": baseline_res.quality_passed,
+            "baseline_rows_promoted": baseline_res.new_unique_events_inserted,
+            "baseline_amount_cents": baseline_cents,
+            "baseline_offsets": baseline_offsets,
+            "anomalous_batch_blocked": blocked_res.quality_blocked,
+            "anomalous_failed_checks": failed_check_names,
+            "core_rows_unchanged_after_block": pipeline.warehouse.core_event_count() == 110,
+            "core_cents_unchanged_after_block": pipeline.warehouse.total_amount_cents() == baseline_cents,
+            "uncommitted_lag_preserved_after_block": diag_after_block["consumer_total_lag"],
+            "dq_audit_log_entries": len(pipeline.warehouse.fetch_dq_audit_log()),
+        },
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rt-data-platform")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -546,9 +747,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     chaos_p.add_argument("--seed", type=int, default=20261205)
     chaos_p.add_argument("--output", type=Path, default=None)
 
+    flow_dq_p = sub.add_parser(
+        "flow-dq-audit",
+        help="Run multi-tenant rate limiting, bounded prefetch hysteresis, AIMD backpressure, and SQL DQ gate audit",
+    )
+    flow_dq_p.add_argument("--seed", type=int, default=20261209)
+    flow_dq_p.add_argument("--output", type=Path, default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "demo":
         return run_demo()
+    if args.cmd == "flow-dq-audit":
+        report = run_flow_control_and_dq_audit(seed=args.seed)
+        formatted = json.dumps(report, indent=2)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(formatted + "\n", encoding="utf-8")
+        print(formatted)
+        return 0
     if args.cmd == "chaos-audit":
         report = run_parquet_and_chaos_audit(
             num_unique_events=args.events,

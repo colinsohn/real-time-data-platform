@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence
 
+from .data_quality import DataQualityGate
 from .kafka_log import KafkaRecord
 
 try:
@@ -35,6 +36,9 @@ class BatchLoadResult:
     batch_sha256: str = ""
     already_committed: bool = False
     late_events_dropped: int = 0
+    quality_passed: bool = True
+    quality_blocked: bool = False
+    quality_report: Optional[Dict[str, Any]] = None
 
 
 def compute_batch_sha256(records: Sequence[KafkaRecord]) -> str:
@@ -270,6 +274,19 @@ class SQLWarehouseLoader:
             )
             """
         )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dq_audit_log (
+                batch_id VARCHAR NOT NULL,
+                passed INTEGER NOT NULL,
+                blocked_promotion INTEGER NOT NULL,
+                staged_rows BIGINT NOT NULL,
+                baseline_core_rows BIGINT NOT NULL,
+                checks_json VARCHAR NOT NULL,
+                evaluated_at_utc VARCHAR NOT NULL
+            )
+            """
+        )
 
     def load_micro_batch(
         self,
@@ -278,6 +295,7 @@ class SQLWarehouseLoader:
         late_events_dropped: int = 0,
         next_offsets_override: Optional[Dict[int, int]] = None,
         record_offsets: bool = True,
+        quality_gate: Optional[DataQualityGate] = None,
     ) -> BatchLoadResult:
         """Stage a Kafka micro-batch, deduplicate by event_id in SQL, record the batch ledger, and refresh the hourly mart."""
         existing = self.conn.execute(
@@ -370,6 +388,47 @@ class SQLWarehouseLoader:
                 """,
                 flat_params,
             )
+
+        quality_passed = True
+        quality_report_dict: Optional[Dict[str, Any]] = None
+        if quality_gate is not None:
+            dq_report = quality_gate.evaluate_staging_batch(self.conn, batch_id)
+            quality_passed = dq_report.passed
+            quality_report_dict = dq_report.to_dict()
+            self.conn.execute(
+                """
+                INSERT INTO dq_audit_log (
+                    batch_id, passed, blocked_promotion, staged_rows,
+                    baseline_core_rows, checks_json, evaluated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dq_report.batch_id,
+                    1 if dq_report.passed else 0,
+                    1 if dq_report.blocked_promotion else 0,
+                    dq_report.staged_rows,
+                    dq_report.baseline_core_rows,
+                    json.dumps(quality_report_dict["checks"], sort_keys=True),
+                    dq_report.evaluated_at_utc,
+                ),
+            )
+            if dq_report.blocked_promotion:
+                self.conn.execute("DELETE FROM stg_telemetry_events WHERE batch_id = ?", (batch_id,))
+                if not self.use_duckdb:
+                    self.conn.commit()
+                return BatchLoadResult(
+                    batch_id=batch_id,
+                    records_received=len(records),
+                    new_unique_events_inserted=0,
+                    duplicates_dropped=0,
+                    next_offsets={},
+                    batch_sha256=batch_sha256,
+                    already_committed=False,
+                    late_events_dropped=int(late_events_dropped),
+                    quality_passed=False,
+                    quality_blocked=True,
+                    quality_report=quality_report_dict,
+                )
 
         # Deduplicate intra-batch via ROW_NUMBER() and cross-batch via NOT EXISTS on core_telemetry_events
         self.conn.execute(
@@ -470,7 +529,35 @@ class SQLWarehouseLoader:
             batch_sha256=batch_sha256,
             already_committed=False,
             late_events_dropped=int(late_events_dropped),
+            quality_passed=quality_passed,
+            quality_blocked=False,
+            quality_report=quality_report_dict,
         )
+
+    def fetch_dq_audit_log(self) -> List[Dict[str, Any]]:
+        """Return all data-quality gate evaluation entries in chronological order."""
+        rows = self.conn.execute(
+            """
+            SELECT batch_id, passed, blocked_promotion, staged_rows,
+                   baseline_core_rows, checks_json, evaluated_at_utc
+            FROM dq_audit_log
+            ORDER BY evaluated_at_utc ASC, batch_id ASC
+            """
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "batch_id": r[0],
+                    "passed": bool(r[1]),
+                    "blocked_promotion": bool(r[2]),
+                    "staged_rows": int(r[3]),
+                    "baseline_core_rows": int(r[4]),
+                    "checks": json.loads(str(r[5])),
+                    "evaluated_at_utc": r[6],
+                }
+            )
+        return out
 
     def fetch_batch_ledger(self) -> List[Dict[str, Any]]:
         """Return all committed micro-batch manifests in chronological order."""
