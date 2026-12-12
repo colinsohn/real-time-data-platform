@@ -183,6 +183,40 @@ WHEN NOT MATCHED THEN
             "bytes_reduction_ratio": round(reduction_ratio, 6),
         }
 
+    def compile_scd2_point_in_time_enrichment(self) -> str:
+        """Compile BigQuery Standard SQL DDL and point-in-time SCD Type 2 enrichment query."""
+        core = self.fq_table("core_telemetry_events")
+        dim = self.fq_table("dim_tenant_tier_scd2")
+        return f"""-- BigQuery SCD Type 2 Tenant Tier Dimension & Point-in-Time Enrichment
+CREATE TABLE IF NOT EXISTS {dim} (
+  surrogate_key STRING NOT NULL,
+  tenant_id STRING NOT NULL,
+  tier STRING NOT NULL,
+  discount_bps INT64 NOT NULL,
+  region STRING NOT NULL,
+  valid_from_ms INT64 NOT NULL,
+  valid_to_ms INT64,
+  is_current BOOL NOT NULL,
+  version_seq INT64 NOT NULL
+)
+CLUSTER BY tenant_id, valid_from_ms;
+
+SELECT
+  e.event_id,
+  e.tenant_id,
+  e.event_ts_ms,
+  e.amount_cents,
+  COALESCE(d.tier, 'unknown') AS point_in_time_tier,
+  COALESCE(d.discount_bps, 0) AS point_in_time_discount_bps,
+  DIV(e.amount_cents * (10000 - COALESCE(d.discount_bps, 0)), 10000) AS net_amount_cents,
+  d.version_seq AS dimension_version_seq
+FROM {core} AS e
+LEFT JOIN {dim} AS d
+  ON e.tenant_id = d.tenant_id
+ AND e.event_ts_ms >= d.valid_from_ms
+ AND (d.valid_to_ms IS NULL OR e.event_ts_ms < d.valid_to_ms);
+"""
+
 
 class SQLWarehouseLoader:
     """Analytical SQL warehouse loader executing staging deduplication and hourly mart rollups."""
@@ -194,7 +228,7 @@ class SQLWarehouseLoader:
             self.conn = duckdb.connect(target)
         else:
             target = str(db_path) if db_path is not None else ":memory:"
-            self.conn = sqlite3.connect(target)
+            self.conn = sqlite3.connect(target, check_same_thread=False)
         self._transaction_broken = False
         self._init_schema()
 

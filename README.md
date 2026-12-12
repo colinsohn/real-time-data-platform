@@ -48,6 +48,9 @@ python -B -m rt_data_platform.cli chaos-audit --output reports/parquet_and_chaos
 
 # 6. Run the multi-tenant flow-control, bounded prefetch & SQL data-quality gate audit
 python -B -m rt_data_platform.cli flow-dq-audit --output reports/flow_control_and_dq_day10_11.json
+
+# 7. Run the point-in-time SCD Type 2 enrichment & HTTP/Prometheus observability audit
+python -B -m rt_data_platform.cli scd2-obs-audit --output reports/scd2_and_observability_day15_16.json
 ```
 
 ---
@@ -219,3 +222,11 @@ replay and row/cents conservation. Output must be new. The measured result is in
 [`reports/warehouse_atomicity_audit.json`](reports/warehouse_atomicity_audit.json).
 The unit suite additionally exercises real process exits before ledger commit,
 failure boundaries, caller-owned transactions and lost commit acknowledgements.
+
+---
+
+## Point-in-Time SCD Type 2 Enrichment & Pipeline Observability ([`reports/scd2_and_observability_day15_16.json`](reports/scd2_and_observability_day15_16.json))
+
+- **Zero-Leakage Temporal Enrichment (`src/rt_data_platform/scd2.py`)**: `CustomerTierSCD2Store` manages transactional half-open `[valid_from_ms, valid_to_ms)` customer tier history in `dim_tenant_tier_scd2` (compatible with both DuckDB and SQLite), rejects backdated/overlapping tier transitions, verifies interval contiguity (`verify_interval_invariants`), and joins `core_telemetry_events` strictly on `event_ts_ms` with fail-closed 1:1 fan-out detection. Pre-onboarding events stay `tier = "unknown"` and late-arriving historical events backfilled through DLQ replay match their true historical tier rather than leaking the tenant's current upgraded tier. `BigQueryCompiler.compile_scd2_point_in_time_enrichment()` emits matching BigQuery Standard SQL DDL and temporal `LEFT JOIN` SQL.
+- **Consumer Lag, Watermark Skew & Prometheus/HTTP Endpoints (`src/rt_data_platform/observability.py`)**: `PipelineObservabilityCollector` collects per-partition consumer lag, lag skew ratio, per-partition event-time watermarks, `watermark_skew_ms = max(wm) - min(wm)`, DLQ ratio, and SQL DQ pass/block counts. `ObservabilityHttpServer` (restricted to loopback addresses) serves `GET /healthz` (`200 OK` or `503 Service Unavailable` on SLA breach), `GET /diagnostics` (JSON), and `GET /metrics` (Prometheus `0.0.4` text exposition format) with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Measured Audit (`python -B -m rt_data_platform.cli scd2-obs-audit`)**: On Apple Silicon (`arm64`, Python 3.13.2, DuckDB 1.5.2, `seed = 20261211`, `1,526.105 ms`), `182/182` events conserved exact 1:1 temporal enrichment across `6` SCD2 versions (`0` interval violations), pre-onboarding event isolated as `unknown`, late-arriving historical backfill matched `free` (`v1`), and point-in-time joins prevented `77` naive current-state tier mismatches and `$1,344.43` (`134,443` cents) of net revenue distortion. Live loopback `/diagnostics` served `25` requests at `p50 = 4.457 ms` / `p95 = 6.154 ms`, `/metrics` emitted `17` Prometheus series, and `/healthz` flagged `503 degraded` when `watermark_skew_ms = 110,000 ms` exceeded the `10,000 ms` threshold.

@@ -1,0 +1,90 @@
+{
+  "audit": "real-time-data-platform-day15-16-scd2-and-observability",
+  "environment": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python_version": "3.13.2",
+    "sql_engine": "duckdb"
+  },
+  "elapsed_ms": 1526.105,
+  "scd2_enrichment": {
+    "total_core_events": 182,
+    "total_enriched_events": 182,
+    "exact_1_to_1_conservation": true,
+    "pre_onboarding_isolated_as_unknown": true,
+    "late_backfill_matched_historical_tier": "free",
+    "leakage_audit": {
+      "total_events_evaluated": 182,
+      "unmatched_pre_onboarding_events": 1,
+      "naive_current_join_tier_mismatches": 77,
+      "point_in_time_net_cents": 1873527,
+      "naive_current_net_cents": 1739084,
+      "prevented_net_revenue_distortion_cents": 134443,
+      "invariant_audit": {
+        "tenants_checked": 3,
+        "total_versions": 6,
+        "valid": true,
+        "violations": []
+      }
+    },
+    "tier_revenue_mart": [
+      {
+        "tier": "enterprise",
+        "event_count": 17,
+        "gross_amount_cents": 189184,
+        "net_amount_cents": 160807,
+        "avg_latency_ms": 46.057
+      },
+      {
+        "tier": "free",
+        "event_count": 83,
+        "gross_amount_cents": 916007,
+        "net_amount_cents": 916007,
+        "avg_latency_ms": 52.962
+      },
+      {
+        "tier": "growth",
+        "event_count": 53,
+        "gross_amount_cents": 587831,
+        "net_amount_cents": 558438,
+        "avg_latency_ms": 51.749
+      },
+      {
+        "tier": "strategic",
+        "event_count": 28,
+        "gross_amount_cents": 304429,
+        "net_amount_cents": 228321,
+        "avg_latency_ms": 48.846
+      },
+      {
+        "tier": "unknown",
+        "event_count": 1,
+        "gross_amount_cents": 10000,
+        "net_amount_cents": 10000,
+        "avg_latency_ms": 22.0
+      }
+    ]
+  },
+  "observability": {
+    "healthz_http_status": 503,
+    "healthz_payload": {
+      "status": "degraded",
+      "degraded_reasons": [
+        "watermark_skew_ms=110000 exceeds threshold=10000"
+      ],
+      "consumer_total_lag": 0,
+      "watermark_skew_ms": 110000,
+      "dq_batches_blocked": 0,
+      "collected_at_utc": "2026-12-12T01:43:29Z"
+    },
+    "consumer_total_lag": 0,
+    "watermark_skew_ms": 110000,
+    "late_events_total": 1,
+    "prometheus_metric_lines": 17,
+    "diagnostics_http_latency_ms": {
+      "samples": 25,
+      "p50_ms": 4.457,
+      "p95_ms": 6.154
+    }
+  }
+}

@@ -56,3 +56,6 @@ jobs:
 
       - name: Verify transactional warehouse rollback and retry audit
         run: PYTHONPATH=.:src python -B scripts/warehouse_atomicity_audit.py --output /tmp/warehouse_atomicity_audit.json
+
+      - name: Verify SCD Type 2 point-in-time enrichment and observability endpoints
+        run: PYTHONPATH=.:src python -B -m rt_data_platform.cli scd2-obs-audit --output /tmp/scd2_obs_audit.json >/dev/null

@@ -22,7 +22,14 @@ from .flow_control import (
     LagDrivenBackpressureController,
     TenantRateLimiter,
 )
+from .observability import (
+    ObservabilityHttpServer,
+    ObservabilityThresholds,
+    PipelineObservabilityCollector,
+    render_prometheus_metrics,
+)
 from .pipeline import StreamingPipeline
+from .scd2 import CustomerTierSCD2Store
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
@@ -722,6 +729,171 @@ def run_flow_control_and_dq_audit(seed: int = 20261209) -> Dict[str, Any]:
     }
 
 
+def run_scd2_and_observability_audit(seed: int = 20261211) -> Dict[str, Any]:
+    """Verify point-in-time SCD2 temporal enrichment (Day 15) and HTTP/Prometheus observability (Day 16)."""
+    import urllib.error
+    import urllib.request
+
+    t0 = time.perf_counter()
+    rng = random.Random(seed)
+    pipeline = StreamingPipeline(num_partitions=4, max_out_of_orderness_ms=60_000)
+    scd2 = CustomerTierSCD2Store(pipeline.warehouse)
+
+    t_base = datetime(2026, 12, 11, 0, 0, 0, tzinfo=timezone.utc)
+    t_base_ms = int(t_base.timestamp() * 1000)
+
+    # Multi-version SCD2 history across 3 tenants
+    scd2.upsert_tier_change("tenant-alpha", "free", t_base_ms + 60_000, discount_bps=0, region="us-west1")
+    scd2.upsert_tier_change("tenant-alpha", "growth", t_base_ms + 3_600_000, discount_bps=500, region="us-west1")
+    scd2.upsert_tier_change("tenant-alpha", "enterprise", t_base_ms + 7_200_000, discount_bps=1500, region="us-west1")
+
+    scd2.upsert_tier_change("tenant-beta", "growth", t_base_ms, discount_bps=500, region="us-east1")
+    scd2.upsert_tier_change("tenant-beta", "strategic", t_base_ms + 5_400_000, discount_bps=2500, region="us-east1")
+
+    scd2.upsert_tier_change("tenant-gamma", "free", t_base_ms, discount_bps=0, region="eu-west1")
+
+    payloads: List[Dict[str, Any]] = []
+    # Pre-onboarding event for tenant-alpha (must NOT leak future 'free'/'enterprise' tier)
+    payloads.append(
+        {
+            "schema_version": "1.0",
+            "event_id": "evt-pre-onboard",
+            "tenant_id": "tenant-alpha",
+            "event_type": "payment_captured",
+            "event_ts": (t_base + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "session_id": "sess-pre",
+            "amount_cents": 10_000,
+            "latency_ms": 22.0,
+            "attributes": {},
+        }
+    )
+
+    tenants = ["tenant-alpha", "tenant-beta", "tenant-gamma"]
+    for i in range(180):
+        tenant = tenants[i % len(tenants)]
+        # Spread events across 3 hours so all SCD2 versions are exercised
+        offset_sec = 120 + (i * 55)
+        ts = t_base + timedelta(seconds=offset_sec)
+        payloads.append(
+            {
+                "schema_version": "1.0",
+                "event_id": f"evt-scd2-{i:04d}",
+                "tenant_id": tenant,
+                "event_type": "payment_captured",
+                "event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "session_id": f"sess-{i % 20}",
+                "amount_cents": 10_000 + rng.randint(0, 2000),
+                "latency_ms": round(rng.uniform(10.0, 90.0), 3),
+                "attributes": {},
+            }
+        )
+
+    pipeline.ingest_raw_events(payloads, ingested_at_ms=t_base_ms + 12_000_000)
+    pipeline.process_next_micro_batch(max_records=500, commit_offsets=True, batch_id="scd2-main-01")
+
+    # Simulate a late-arriving historical event for tenant-alpha backfilled after upgrade to enterprise
+    late_historical = [
+        {
+            "schema_version": "1.0",
+            "event_id": "evt-late-hist-01",
+            "tenant_id": "tenant-alpha",
+            "event_type": "payment_captured",
+            "event_ts": (t_base + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "session_id": "sess-late",
+            "amount_cents": 20_000,
+            "latency_ms": 30.0,
+            "attributes": {},
+        }
+    ]
+    pipeline.ingest_raw_events(late_historical, ingested_at_ms=t_base_ms + 12_100_000)
+    # Process triggers watermark late routing to DLQ, then replay backfills into warehouse
+    pipeline.process_next_micro_batch(max_records=10, commit_offsets=True, batch_id="scd2-late-02")
+    replay_res = pipeline.replay_dead_letters(allow_late_backfill=True)
+    assert replay_res.warehouse_inserted == 1
+
+    enriched = scd2.enrich_core_events()
+    by_id = {ev.event_id: ev for ev in enriched}
+    assert by_id["evt-pre-onboard"].tier == "unknown"
+    assert by_id["evt-pre-onboard"].matched_point_in_time is False
+    assert by_id["evt-late-hist-01"].tier == "free"
+    assert by_id["evt-late-hist-01"].dimension_version_seq == 1
+    assert by_id["evt-late-hist-01"].net_amount_cents == 20_000
+
+    leakage_audit = scd2.detect_future_leakage_delta()
+    tier_mart = scd2.compute_tier_revenue_mart()
+
+    # Day 16: Observability collector + live loopback HTTP endpoints
+    collector = PipelineObservabilityCollector(
+        pipeline,
+        thresholds=ObservabilityThresholds(
+            max_consumer_total_lag=50,
+            max_watermark_skew_ms=10_000,
+            max_dlq_ratio=0.50,
+            max_dq_blocked_batches=0,
+        ),
+    )
+
+    endpoint_latencies_ms: List[float] = []
+    with ObservabilityHttpServer(collector, host="127.0.0.1", port=0) as srv:
+        for _ in range(25):
+            req_t0 = time.perf_counter()
+            with urllib.request.urlopen(f"{srv.base_url}/diagnostics", timeout=3.0) as resp:
+                assert resp.status == 200
+                diag_json = json.loads(resp.read().decode("utf-8"))
+            endpoint_latencies_ms.append((time.perf_counter() - req_t0) * 1000.0)
+
+        with urllib.request.urlopen(f"{srv.base_url}/metrics", timeout=3.0) as resp:
+            assert resp.status == 200
+            prom_text = resp.read().decode("utf-8")
+
+        try:
+            with urllib.request.urlopen(f"{srv.base_url}/healthz", timeout=3.0) as resp:
+                health_status_code = resp.status
+                health_json = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            health_status_code = err.code
+            health_json = json.loads(err.read().decode("utf-8"))
+            err.close()
+
+    endpoint_latencies_ms.sort()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    return {
+        "audit": "real-time-data-platform-day15-16-scd2-and-observability",
+        "environment": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "python_version": platform.python_version(),
+            "sql_engine": pipeline.warehouse.engine_name,
+        },
+        "elapsed_ms": elapsed_ms,
+        "scd2_enrichment": {
+            "total_core_events": pipeline.warehouse.core_event_count(),
+            "total_enriched_events": len(enriched),
+            "exact_1_to_1_conservation": len(enriched) == pipeline.warehouse.core_event_count(),
+            "pre_onboarding_isolated_as_unknown": by_id["evt-pre-onboard"].tier == "unknown",
+            "late_backfill_matched_historical_tier": by_id["evt-late-hist-01"].tier,
+            "leakage_audit": leakage_audit,
+            "tier_revenue_mart": tier_mart,
+        },
+        "observability": {
+            "healthz_http_status": health_status_code,
+            "healthz_payload": health_json,
+            "consumer_total_lag": diag_json["consumer_total_lag"],
+            "watermark_skew_ms": diag_json["watermark_skew_ms"],
+            "late_events_total": diag_json["late_events_total"],
+            "prometheus_metric_lines": len(
+                [ln for ln in prom_text.splitlines() if ln and not ln.startswith("#")]
+            ),
+            "diagnostics_http_latency_ms": {
+                "samples": len(endpoint_latencies_ms),
+                "p50_ms": round(_percentile(endpoint_latencies_ms, 50.0), 3),
+                "p95_ms": round(_percentile(endpoint_latencies_ms, 95.0), 3),
+            },
+        },
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rt-data-platform")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -754,9 +926,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     flow_dq_p.add_argument("--seed", type=int, default=20261209)
     flow_dq_p.add_argument("--output", type=Path, default=None)
 
+    scd2_obs_p = sub.add_parser(
+        "scd2-obs-audit",
+        help="Run point-in-time SCD Type 2 enrichment and HTTP/Prometheus observability audit",
+    )
+    scd2_obs_p.add_argument("--seed", type=int, default=20261211)
+    scd2_obs_p.add_argument("--output", type=Path, default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "demo":
         return run_demo()
+    if args.cmd == "scd2-obs-audit":
+        report = run_scd2_and_observability_audit(seed=args.seed)
+        formatted = json.dumps(report, indent=2)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(formatted + "\n", encoding="utf-8")
+        print(formatted)
+        return 0
     if args.cmd == "flow-dq-audit":
         report = run_flow_control_and_dq_audit(seed=args.seed)
         formatted = json.dumps(report, indent=2)
