@@ -1,0 +1,15 @@
+.git
+.venv
+venv
+__pycache__
+**/__pycache__
+.pytest_cache
+*.egg-info
+build
+dist
+data
+reports
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.db
