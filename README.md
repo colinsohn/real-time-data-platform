@@ -1,5 +1,20 @@
 # Real-Time Data Platform (`real-time-data-platform`)
 
+## Offline ingestion cost and freshness model
+
+The [deployment analysis](DEPLOYMENT.md) and
+[reproducible 36-scenario report](reports/ingestion_cost_model_2026-12-13.json)
+compare selected Storage Write API and GCS Parquet/shared-pool load components
+using dated primary-source prices and explicit assumptions. Decimal arithmetic,
+account-shared allowance, object rounding, live/soft-deleted storage, retry/fan-out
+load budgets and conditional freshness checks are tested. No cloud resources,
+SDK calls, measured cloud latency or invoice prediction are involved.
+
+```bash
+PYTHONPATH=src python -B scripts/ingestion_cost_audit.py --output /tmp/new-cost-model.json
+cmp reports/ingestion_cost_model_2026-12-13.json /tmp/new-cost-model.json
+```
+
 End-to-end **real-time event streaming, partitioned Kafka log engine, dead-letter quarantine, DuckDB SQL micro-batch deduplication, and BigQuery Standard SQL staging compiler** in Python, SQL, and Docker.
 
 ---

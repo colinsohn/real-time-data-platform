@@ -31,7 +31,7 @@ jobs:
           python -m pip install -e .
 
       - name: Run syntax and bytecode check
-        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py scripts/rebalance_demo.py scripts/warehouse_atomicity_audit.py tests/*.py
+        run: python -m py_compile src/rt_data_platform/*.py platform_core/*.py benchmark.py cmd_demo.py scripts/rebalance_demo.py scripts/warehouse_atomicity_audit.py scripts/ingestion_cost_audit.py tests/*.py
 
       - name: Run unit and integration test suite
         run: |
@@ -59,3 +59,8 @@ jobs:
 
       - name: Verify SCD Type 2 point-in-time enrichment and observability endpoints
         run: PYTHONPATH=.:src python -B -m rt_data_platform.cli scd2-obs-audit --output /tmp/scd2_obs_audit.json >/dev/null
+
+      - name: Reproduce offline ingestion component model without cloud access
+        run: |
+          PYTHONPATH=src python -B scripts/ingestion_cost_audit.py --output /tmp/ci_ingestion_cost_model.json >/dev/null
+          cmp reports/ingestion_cost_model_2026-12-13.json /tmp/ci_ingestion_cost_model.json

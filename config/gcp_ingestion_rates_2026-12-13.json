@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "verified_on_pacific": "2026-12-13",
+  "currency": "USD",
+  "region": "us-central1",
+  "scope": "GCS regional Standard flat namespace; co-located BigQuery shared-pool loads; list components only, not an invoice",
+  "storage_write_usd_per_gib": "0.025",
+  "storage_write_free_gib_per_billing_month": "2048",
+  "gcs_standard_usd_per_gib_hour": "0.000027397",
+  "gcs_class_a_usd_per_1000": "0.005",
+  "gcs_class_b_usd_per_1000": "0.0004",
+  "load_jobs_per_table_per_day": 1500,
+  "load_jobs_per_project_per_day": 100000,
+  "sources": [
+    {"url": "https://cloud.google.com/bigquery/pricing", "fields": ["storage_write_usd_per_gib", "storage_write_free_gib_per_billing_month"], "note": "gRPC Storage Write API; shared-pool load processing has no ingestion fee; dedicated capacity differs"},
+    {"url": "https://cloud.google.com/storage/pricing", "fields": ["gcs_standard_usd_per_gib_hour", "gcs_class_a_usd_per_1000", "gcs_class_b_usd_per_1000"], "note": "Iowa regional Standard, flat namespace; live and soft-deleted storage are billed"},
+    {"url": "https://docs.cloud.google.com/bigquery/quotas#load_jobs", "fields": ["load_jobs_per_table_per_day", "load_jobs_per_project_per_day"], "note": "failed load attempts count; below daily totals does not guarantee quota admission"},
+    {"url": "https://docs.cloud.google.com/storage/docs/soft-delete", "fields": [], "note": "seven-day default soft deletion informs an explicit scenario assumption, not a deployed bucket setting"}
+  ]
+}
