@@ -198,7 +198,7 @@ def run_audit(bootstrap, events=120):
             report = {"format_version": 1, "status": "passed", "audit": "real-broker-sql-restart-replay",
                       "environment": {"python": platform.python_version(), "kafka_python": kafka.__version__,
                                       "broker_api_version": list(consumer.config["api_version"]),
-                                      "sql_engine": loader.engine_name},
+                                      "sql_engine": loader.engine_name, "sql_staging_backend": loader.staging_backend},
                       "unique_valid_events": events, "duplicate_valid_inputs": events // 10,
                       "invalid_inputs": 3, "input_records": len(payloads), "partitions": 3,
                       "next_offsets": expected_offsets, "unique_rows": loader.core_event_count(),

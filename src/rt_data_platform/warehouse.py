@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 from .data_quality import DataQualityGate
@@ -221,8 +222,12 @@ LEFT JOIN {dim} AS d
 class SQLWarehouseLoader:
     """Analytical SQL warehouse loader executing staging deduplication and hourly mart rollups."""
 
-    def __init__(self, db_path: Optional[Path] = None, prefer_duckdb: bool = True) -> None:
+    def __init__(self, db_path: Optional[Path] = None, prefer_duckdb: bool = True,
+                 duckdb_staging: str = "arrow") -> None:
+        if duckdb_staging not in ("arrow", "values"):
+            raise ValueError("duckdb_staging must be arrow or values")
         self.use_duckdb = bool(prefer_duckdb and HAS_DUCKDB)
+        self.staging_backend = duckdb_staging if self.use_duckdb else "values"
         if self.use_duckdb:
             target = str(db_path) if db_path is not None else ":memory:"
             self.conn = duckdb.connect(target)
@@ -231,6 +236,45 @@ class SQLWarehouseLoader:
             self.conn = sqlite3.connect(target, check_same_thread=False)
         self._transaction_broken = False
         self._init_schema()
+
+    def _insert_staging_rows(self, rows) -> None:
+        columns = ("batch_id", "event_id", "schema_version", "tenant_id", "event_type",
+                   "event_ts", "event_ts_ms", "event_date", "event_hour_utc", "session_id",
+                   "amount_cents", "latency_ms", "attributes_json", "kafka_topic",
+                   "kafka_partition", "kafka_offset")
+        column_sql = ", ".join(columns)
+        if self.staging_backend == "arrow":
+            import pyarrow as pa
+            types = [pa.string()] * len(columns)
+            for index in (6, 8, 10, 14, 15):
+                types[index] = pa.int64()
+            types[11] = pa.float64()
+            # Build explicit typed columns; never rely on inferred null/numeric
+            # types or SQL interpolation of event values. Caller owns the SQL tx.
+            table = pa.Table.from_arrays(
+                [pa.array([row[i] for row in rows], type=kind, from_pandas=False)
+                 for i, kind in enumerate(types)], names=list(columns))
+            name = "_rt_stage_" + uuid.uuid4().hex
+            try:
+                self.conn.register(name, table)
+                self.conn.execute(f'INSERT INTO stg_telemetry_events ({column_sql}) SELECT {column_sql} FROM "{name}"')
+            finally:
+                try:
+                    # Also clean up if registration succeeded but its caller
+                    # observed an error/acknowledgement loss.
+                    self.conn.unregister(name)
+                except Exception as error:
+                    self._transaction_broken = True
+                    raise WarehouseTransactionStateError(
+                        "Arrow view cleanup failed; close/reopen before retrying") from error
+        else:
+            # Retain the exact 250-row parameterized path as SQLite fallback and
+            # explicit DuckDB comparison mode. No implicit Arrow-error fallback.
+            for start in range(0, len(rows), 250):
+                chunk = rows[start:start + 250]
+                placeholders = ", ".join(["(" + ", ".join(["?"] * 16) + ")"] * len(chunk))
+                self.conn.execute(f"INSERT INTO stg_telemetry_events ({column_sql}) VALUES {placeholders}",
+                                  [item for row in chunk for item in row])
 
     @property
     def engine_name(self) -> str:
@@ -460,22 +504,7 @@ class SQLWarehouseLoader:
         before_count = self.core_event_count()
 
         self.conn.execute("DELETE FROM stg_telemetry_events WHERE batch_id = ?", (batch_id,))
-        chunk_size = 250
-        for start in range(0, len(rows), chunk_size):
-            chunk = rows[start : start + chunk_size]
-            placeholders = ", ".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
-            flat_params = [item for tup in chunk for item in tup]
-            self.conn.execute(
-                f"""
-                INSERT INTO stg_telemetry_events (
-                    batch_id, event_id, schema_version, tenant_id, event_type,
-                    event_ts, event_ts_ms, event_date, event_hour_utc, session_id,
-                    amount_cents, latency_ms, attributes_json, kafka_topic,
-                    kafka_partition, kafka_offset
-                ) VALUES {placeholders}
-                """,
-                flat_params,
-            )
+        self._insert_staging_rows(rows)
 
         quality_passed = True
         quality_report_dict: Optional[Dict[str, Any]] = None

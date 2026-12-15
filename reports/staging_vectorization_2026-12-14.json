@@ -1,0 +1,311 @@
+{
+  "format_version": 1,
+  "status": "passed",
+  "comparisons": {
+    "minimal_runtime": {
+      "format_version": 1,
+      "audit": "duckdb-staging-values-vs-arrow",
+      "status": "passed",
+      "events": 2000,
+      "amount_cents": 246000,
+      "partitions": 4,
+      "sql_threads": 1,
+      "repeats": 5,
+      "warmups_per_backend": 1,
+      "timings": {
+        "values": {
+          "seconds": [
+            2.122467013000005,
+            2.1060116469999457,
+            2.211647294000045,
+            2.2583469009999817,
+            2.250778817000082
+          ],
+          "median_seconds": 2.211647294000045,
+          "records_per_second_at_median": 904.3033242351886
+        },
+        "arrow": {
+          "seconds": [
+            0.031020255999919755,
+            0.030020775000025424,
+            0.04088274100001854,
+            0.032679024000003665,
+            0.033205529999918326
+          ],
+          "median_seconds": 0.032679024000003665,
+          "records_per_second_at_median": 61201.33820397377
+        }
+      },
+      "median_values_over_arrow_ratio": 67.67788701400008,
+      "semantic_state_sha256": "147561b1075e546c531d27d80a896c533e75acae92863aa700af732eb7623fcf",
+      "profiles_top_self_seconds": {
+        "values": [
+          {
+            "function": "find_spec",
+            "calls": 384336,
+            "self_seconds": 1.207637,
+            "cumulative_seconds": 3.574851
+          },
+          {
+            "function": "_path_join",
+            "calls": 1921680,
+            "self_seconds": 0.889711,
+            "cumulative_seconds": 1.495188
+          },
+          {
+            "function": "<built-in method posix.stat>",
+            "calls": 384336,
+            "self_seconds": 0.50602,
+            "cumulative_seconds": 0.50602
+          },
+          {
+            "function": "<method 'rstrip' of 'str' objects>",
+            "calls": 3843360,
+            "self_seconds": 0.366272,
+            "cumulative_seconds": 0.366272
+          },
+          {
+            "function": "_get_spec",
+            "calls": 64056,
+            "self_seconds": 0.279561,
+            "cumulative_seconds": 3.973024
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "calls": 1921701,
+            "self_seconds": 0.239302,
+            "cumulative_seconds": 0.239302
+          },
+          {
+            "function": "_verbose_message",
+            "calls": 1921680,
+            "self_seconds": 0.209937,
+            "cumulative_seconds": 0.209937
+          },
+          {
+            "function": "_find_spec",
+            "calls": 64056,
+            "self_seconds": 0.171227,
+            "cumulative_seconds": 4.367399
+          }
+        ],
+        "arrow": [
+          {
+            "function": "compute_batch_sha256",
+            "calls": 1,
+            "self_seconds": 0.001505,
+            "cumulative_seconds": 0.002471
+          },
+          {
+            "function": "find_spec",
+            "calls": 336,
+            "self_seconds": 0.001112,
+            "cumulative_seconds": 0.003255
+          },
+          {
+            "function": "<method 'get' of 'dict' objects>",
+            "calls": 4168,
+            "self_seconds": 0.001015,
+            "cumulative_seconds": 0.001015
+          },
+          {
+            "function": "_path_join",
+            "calls": 1680,
+            "self_seconds": 0.000765,
+            "cumulative_seconds": 0.00128
+          },
+          {
+            "function": "<built-in method posix.stat>",
+            "calls": 336,
+            "self_seconds": 0.000531,
+            "cumulative_seconds": 0.000531
+          },
+          {
+            "function": "<method 'rstrip' of 'str' objects>",
+            "calls": 3360,
+            "self_seconds": 0.000306,
+            "cumulative_seconds": 0.000306
+          },
+          {
+            "function": "_get_spec",
+            "calls": 56,
+            "self_seconds": 0.000256,
+            "cumulative_seconds": 0.003627
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "calls": 1685,
+            "self_seconds": 0.000249,
+            "cumulative_seconds": 0.000249
+          }
+        ]
+      },
+      "warehouse_source_sha256": "eb2f90ea14a3a2f4a582cee1d9a6e368a4d239076ded9524ad8d2211d50b1801",
+      "benchmark_source_sha256": "69bf493a1816dc79449bc455f387a65dd4a4b5b343a4f502eb9b2c178b845236",
+      "environment": {
+        "python": "3.12.16",
+        "duckdb": "1.4.2",
+        "pyarrow": "21.0.0",
+        "optional_packages": {
+          "numpy": null,
+          "pandas": null
+        },
+        "platform": "Linux-6.18.64-x86_64-with-glibc2.41"
+      },
+      "scope": "local synthetic one-batch DuckDB VALUES-250 reference vs typed Arrow staging, one SQL thread; end-to-end load_micro_batch includes transaction/DQ/dedup/mart/ledger; excludes fixture creation/schema/init/first imports/replay/profiling; fresh file DB each sample, alternating order; no real-broker/cloud/production capacity or cross-host comparison claim; timings are not CI thresholds"
+    },
+    "numpy_pandas_runtime": {
+      "format_version": 1,
+      "audit": "duckdb-staging-values-vs-arrow",
+      "status": "passed",
+      "events": 2000,
+      "amount_cents": 246000,
+      "partitions": 4,
+      "sql_threads": 1,
+      "repeats": 5,
+      "warmups_per_backend": 1,
+      "timings": {
+        "values": {
+          "seconds": [
+            0.20476631099995757,
+            0.19821526800001266,
+            0.1970833399999492,
+            0.19362257599993882,
+            0.1941400519999661
+          ],
+          "median_seconds": 0.1970833399999492,
+          "records_per_second_at_median": 10147.991200070566
+        },
+        "arrow": {
+          "seconds": [
+            0.02639211299992894,
+            0.029480798999998115,
+            0.028840557999956218,
+            0.026144240000007812,
+            0.02727725099998679
+          ],
+          "median_seconds": 0.02727725099998679,
+          "records_per_second_at_median": 73321.17155064375
+        }
+      },
+      "median_values_over_arrow_ratio": 7.225190690955062,
+      "semantic_state_sha256": "147561b1075e546c531d27d80a896c533e75acae92863aa700af732eb7623fcf",
+      "profiles_top_self_seconds": {
+        "values": [
+          {
+            "function": "compute_batch_sha256",
+            "calls": 1,
+            "self_seconds": 0.00131,
+            "cumulative_seconds": 0.002125
+          },
+          {
+            "function": "<method 'get' of 'dict' objects>",
+            "calls": 4000,
+            "self_seconds": 0.000843,
+            "cumulative_seconds": 0.000843
+          },
+          {
+            "function": "<built-in method builtins.max>",
+            "calls": 2007,
+            "self_seconds": 0.000223,
+            "cumulative_seconds": 0.000223
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "calls": 2000,
+            "self_seconds": 0.000157,
+            "cumulative_seconds": 0.000157
+          },
+          {
+            "function": "<method 'strftime' of 'datetime.date' objects>",
+            "calls": 2,
+            "self_seconds": 6.7e-05,
+            "cumulative_seconds": 6.7e-05
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "calls": 21,
+            "self_seconds": 6.6e-05,
+            "cumulative_seconds": 6.6e-05
+          },
+          {
+            "function": "<built-in method _hashlib.openssl_sha256>",
+            "calls": 1,
+            "self_seconds": 6.1e-05,
+            "cumulative_seconds": 6.1e-05
+          },
+          {
+            "function": "<built-in method _abc._abc_instancecheck>",
+            "calls": 54,
+            "self_seconds": 4.1e-05,
+            "cumulative_seconds": 4.1e-05
+          }
+        ],
+        "arrow": [
+          {
+            "function": "compute_batch_sha256",
+            "calls": 1,
+            "self_seconds": 0.001695,
+            "cumulative_seconds": 0.002626
+          },
+          {
+            "function": "<method 'get' of 'dict' objects>",
+            "calls": 4000,
+            "self_seconds": 0.000945,
+            "cumulative_seconds": 0.000945
+          },
+          {
+            "function": "<built-in method builtins.max>",
+            "calls": 2007,
+            "self_seconds": 0.000218,
+            "cumulative_seconds": 0.000218
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "calls": 2000,
+            "self_seconds": 0.000193,
+            "cumulative_seconds": 0.000193
+          },
+          {
+            "function": "<method 'strftime' of 'datetime.date' objects>",
+            "calls": 2,
+            "self_seconds": 8.4e-05,
+            "cumulative_seconds": 8.4e-05
+          },
+          {
+            "function": "<built-in method _hashlib.openssl_sha256>",
+            "calls": 1,
+            "self_seconds": 6.5e-05,
+            "cumulative_seconds": 6.5e-05
+          },
+          {
+            "function": "encode",
+            "calls": 16,
+            "self_seconds": 6e-05,
+            "cumulative_seconds": 6.6e-05
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "calls": 5,
+            "self_seconds": 4.8e-05,
+            "cumulative_seconds": 4.8e-05
+          }
+        ]
+      },
+      "warehouse_source_sha256": "eb2f90ea14a3a2f4a582cee1d9a6e368a4d239076ded9524ad8d2211d50b1801",
+      "benchmark_source_sha256": "69bf493a1816dc79449bc455f387a65dd4a4b5b343a4f502eb9b2c178b845236",
+      "environment": {
+        "python": "3.12.16",
+        "duckdb": "1.4.2",
+        "pyarrow": "21.0.0",
+        "optional_packages": {
+          "numpy": "2.3.5",
+          "pandas": "2.3.3"
+        },
+        "platform": "Linux-6.18.64-x86_64-with-glibc2.41"
+      },
+      "scope": "local synthetic one-batch DuckDB VALUES-250 reference vs typed Arrow staging, one SQL thread; end-to-end load_micro_batch includes transaction/DQ/dedup/mart/ledger; excludes fixture creation/schema/init/first imports/replay/profiling; fresh file DB each sample, alternating order; no real-broker/cloud/production capacity or cross-host comparison claim; timings are not CI thresholds"
+    }
+  },
+  "interpretation": "Same-host within-environment paired measurements, not cross-host/production capacity. Minimal runtime has no NumPy/pandas; repeated import-resolution work appears in VALUES profile and amplifies its ratio. NumPy/pandas sensitivity is separate. Cold startup/imports, schema creation, fixture generation, replay and profiling are outside timed regions; correctness/replay checks and row cardinality are mandatory."
+}
