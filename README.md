@@ -2,6 +2,60 @@
 
 End-to-end **real-time event streaming, partitioned Kafka log engine, dead-letter quarantine, DuckDB SQL micro-batch deduplication, and BigQuery Standard SQL staging compiler** in Python, SQL, and Docker.
 
+The default Python demo uses the deterministic local log engine. The separate
+Compose integration gate below uses an actual Redpanda broker and Kafka client;
+the local simulator is never a fallback for that gate.
+
+## Required real-broker integration gate
+
+```bash
+docker compose config --quiet
+docker compose up --build --abort-on-container-exit --exit-code-from stream-worker
+docker compose cp stream-worker:/tmp/broker_smoke.json /tmp/broker_smoke.json
+docker compose down --volumes --remove-orphans
+```
+
+Use a disposable Compose project. The broker's plaintext host listener binds only
+to `127.0.0.1:19092`; the worker uses `redpanda:9092` on the Compose network. A
+health check gates worker startup. The dedicated image installs pinned
+`kafka-python==2.2.17`, leaving the standard runtime image unchanged. The existing
+Redpanda `v24.2.8` image is retained as a reproducible test fixture, not a
+production deployment recommendation. No cloud service or credentials are used.
+
+`scripts/broker_smoke.py` creates uniquely named input/DLQ topics and a consumer
+group on that disposable broker. It requires actual broker acknowledgements and
+group assignment; it fails on missing dependencies, timeouts or conservation
+errors. It checks:
+
+- Three partitions receive 120 unique valid synthetic events, 12 duplicate valid
+  deliveries and three invalid payloads, with exact topic/partition/offset bounds.
+- An injected SQL ledger-write failure rolls back the warehouse without advancing
+  broker offsets. Retrying the batch conserves 120 rows and 14,760 cents.
+- Closing/reopening the SQL loader and Kafka consumer after SQL commit but before
+  broker commit redelivers all 135 records. The persisted SQL ledger recognizes
+  the exact replay and inserts zero additional rows.
+- Synchronous broker commits use the next offset for every consumed partition,
+  including invalid inputs. A further consumer restart resumes at those offsets
+  with no redelivery and zero remaining input lag.
+- Invalid records retain source coordinates in the real DLQ topic. The replay
+  deliberately creates six DLQ messages for three source records; DLQ delivery
+  is at-least-once, with stable source keys for downstream deduplication.
+
+The required GitHub Actions broker job runs this gate, prints diagnostics,
+uploads the measured JSON receipt and removes its own containers/volumes even
+after failure. The ordinary 53-test local suite includes three new contract
+checks; those tests alone do not certify a broker run. Missing Docker locally
+must be reported as unverified rather than passed. To run the client directly,
+install both requirements files and supply `--bootstrap` explicitly, targeting
+only a disposable broker; it creates/deletes its unique topics.
+
+This is a single-broker, single-active-consumer correctness audit with orderly
+client restarts. It does not verify concurrent rebalance/fencing, abrupt broker
+failure, replication, production throughput, a general production adapter or
+atomic transactions spanning Kafka and SQL. The measured elapsed time includes
+startup/group coordination and is not a throughput benchmark. Offset semantics
+follow the [Kafka consumer API](https://kafka-python.readthedocs.io/en/2.2.17/apidoc/KafkaConsumer.html).
+
 ---
 
 ## Architecture Overview

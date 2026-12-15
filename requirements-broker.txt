@@ -1,0 +1,2 @@
+# Only the disposable real-broker integration image needs this client.
+kafka-python==2.2.17

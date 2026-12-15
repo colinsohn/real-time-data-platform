@@ -20,6 +20,16 @@ flowchart LR
 
 ## 2. Core Components & Invariants
 
+The core pipeline below uses the deterministic local log engine. The separate
+`scripts/broker_smoke.py` Compose/CI integration gate exercises the existing
+contract and DuckDB loader against real Kafka-wire-protocol produce, group poll,
+DLQ sends, synchronous next-offset commits and consumer restart. It preserves
+broker coordinates in normalized warehouse records. SQL success before broker
+commit permits redelivery; the SQL ledger recognizes that replay. DLQ sends are
+also at-least-once and may duplicate by stable source coordinate. This bounded
+single-broker audit is not a production streaming adapter or concurrent rebalance
+implementation.
+
 ### 2.1 Versioned Event Contract & Dead-Letter Quarantine (`src/rt_data_platform/contract.py`)
 - Enforces `schema_version == "1.0"`, non-empty `event_id`, `tenant_id`, `session_id`, explicit-timezone ISO-8601 `event_ts` (normalized to UTC millisecond epoch `event_ts_ms`, `event_date`, and `event_hour_utc`), domain-checked `event_type`, non-negative integer `amount_cents`, and non-negative float `latency_ms`.
 - Any malformed JSON, missing field, unparseable timestamp, or negative monetary value is immediately converted into an immutable `DeadLetterRecord` with a machine-readable `reason_code` (`MALFORMED_JSON`, `UNSUPPORTED_SCHEMA_VERSION`, `MISSING_REQUIRED_FIELD`, `INVALID_EVENT_TYPE`, `INVALID_TIMESTAMP`, `INVALID_AMOUNT_CENTS`) and routed to `events.dlq.v1` so a single bad producer deploy never stalls consumer partitions.
