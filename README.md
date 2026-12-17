@@ -1,5 +1,67 @@
 # Real-Time Data Platform (`real-time-data-platform`)
 
+## Typed Arrow staging and measured reference comparison
+
+DuckDB now stages micro-batches through explicit PyArrow columns and one
+`INSERT ... SELECT` inside the existing SQL transaction. SQLite retains the
+250-row parameterized path. `SQLWarehouseLoader(duckdb_staging="values")` keeps
+that reference path on DuckDB for comparisons; the default is `"arrow"`. There
+is no silent fallback if Arrow conversion/import fails. The repository pins
+PyArrow 21.0.0; the normal and broker images install the same runtime requirement.
+
+```bash
+PYTHONPATH=.:src python -B scripts/staging_benchmark.py --events 2000 --repeats 5 --output /tmp/new-staging-audit.json
+```
+
+The [December 14 measured report](reports/staging_vectorization_2026-12-14.json)
+compares the same single 2,000-event synthetic batch (246,000 cents), one DuckDB
+SQL thread, new file database per sample, one warmup/backend and five alternating
+timed pairs. Timers include the full `load_micro_batch` transaction, Arrow
+construction/copies/registration, DQ, deduplication, mart and ledger work. Fixture
+generation, schema/init, first imports, replay and separate cProfile diagnostics
+are excluded. Exact core/mart/ledger digests and replay conservation are required;
+declared input cardinality is checked so a capped poll cannot shrink the workload.
+
+| Local dependency environment | VALUES-250 median | Arrow median | Within-environment ratio |
+| --- | ---: | ---: | ---: |
+| Minimal runtime, no NumPy/pandas | 2.21165 s | 0.03268 s | 67.68x |
+| NumPy 2.3.5 +pandas 2.3.3 | 0.19708 s | 0.02728 s | 7.23x |
+
+The minimal-runtime profile shows repeated optional-import resolution on the
+parameter path, amplifying its ratio. These are bounded, same-host comparisons,
+not a universal speedup or production/broker/cloud throughput. Cold-start and
+small-batch latency, other schemas, concurrency and memory peaks remain unmeasured.
+The NumPy/pandas packages were installed only in a separate benchmark environment,
+not added as project runtime requirements. CI checks conservation and emits its
+own timings without a brittle speed threshold or replacing the historical report.
+
+Temporary Arrow view names are unique per call. Views are unregistered after
+success or insertion/registration-acknowledgement errors; cleanup failure poisons
+the loader until close/reopen. Existing rollback, caller-transaction, DQ-block,
+ledger and post-SQL broker-offset semantics are preserved. Five new test methods
+cover chunk boundaries, duplicate replay, DuckDB/SQLite parity, exact large
+integers/Unicode, missing Arrow, rollback, view cleanup and poison/reopen recovery.
+Arrow adds batch-sized column buffers; this is not zero-copy or constant-memory
+ingestion. Connection ownership remains exclusive.
+
+Implementation references: [DuckDB Arrow import](https://duckdb.org/docs/1.4/guides/python/import_arrow)
+and [PyArrow typed tables](https://arrow.apache.org/docs/21.0/python/generated/pyarrow.Table.html).
+
+## Offline ingestion cost and freshness model
+
+The [deployment analysis](DEPLOYMENT.md) and
+[reproducible 36-scenario report](reports/ingestion_cost_model_2026-12-13.json)
+compare selected Storage Write API and GCS Parquet/shared-pool load components
+using dated primary-source prices and explicit assumptions. Decimal arithmetic,
+account-shared allowance, object rounding, live/soft-deleted storage, retry/fan-out
+load budgets and conditional freshness checks are tested. No cloud resources,
+SDK calls, measured cloud latency or invoice prediction are involved.
+
+```bash
+PYTHONPATH=src python -B scripts/ingestion_cost_audit.py --output /tmp/new-cost-model.json
+cmp reports/ingestion_cost_model_2026-12-13.json /tmp/new-cost-model.json
+```
+
 End-to-end **real-time event streaming, partitioned Kafka log engine, dead-letter quarantine, DuckDB SQL micro-batch deduplication, and BigQuery Standard SQL staging compiler** in Python, SQL, and Docker.
 
 The default Python demo uses the deterministic local log engine. The separate

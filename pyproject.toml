@@ -14,6 +14,7 @@ authors = [
 ]
 dependencies = [
   "duckdb>=1.1.0",
+  "pyarrow==21.0.0",
 ]
 
 [project.optional-dependencies]
