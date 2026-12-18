@@ -68,6 +68,9 @@ jobs:
       - name: Verify Arrow/reference SQL staging conservation and profiling
         run: PYTHONPATH=.:src python -B scripts/staging_benchmark.py --events 1000 --repeats 2 --output /tmp/ci_staging_benchmark.json
 
+      - name: Verify seeded tenant skew and conservation benchmark
+        run: PYTHONPATH=src python -B -m rt_data_platform.skew_benchmark --events 1000 --repeats 2 --output /tmp/tenant-skew.json
+
   broker-smoke:
     name: Real Redpanda broker, SQL rollback and restart replay
     runs-on: ubuntu-latest
