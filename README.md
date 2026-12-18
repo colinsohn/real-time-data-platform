@@ -346,3 +346,18 @@ failure boundaries, caller-owned transactions and lost commit acknowledgements.
 - **Zero-Leakage Temporal Enrichment (`src/rt_data_platform/scd2.py`)**: `CustomerTierSCD2Store` manages transactional half-open `[valid_from_ms, valid_to_ms)` customer tier history in `dim_tenant_tier_scd2` (compatible with both DuckDB and SQLite), rejects backdated/overlapping tier transitions, verifies interval contiguity (`verify_interval_invariants`), and joins `core_telemetry_events` strictly on `event_ts_ms` with fail-closed 1:1 fan-out detection. Pre-onboarding events stay `tier = "unknown"` and late-arriving historical events backfilled through DLQ replay match their true historical tier rather than leaking the tenant's current upgraded tier. `BigQueryCompiler.compile_scd2_point_in_time_enrichment()` emits matching BigQuery Standard SQL DDL and temporal `LEFT JOIN` SQL.
 - **Consumer Lag, Watermark Skew & Prometheus/HTTP Endpoints (`src/rt_data_platform/observability.py`)**: `PipelineObservabilityCollector` collects per-partition consumer lag, lag skew ratio, per-partition event-time watermarks, `watermark_skew_ms = max(wm) - min(wm)`, DLQ ratio, and SQL DQ pass/block counts. `ObservabilityHttpServer` (restricted to loopback addresses) serves `GET /healthz` (`200 OK` or `503 Service Unavailable` on SLA breach), `GET /diagnostics` (JSON), and `GET /metrics` (Prometheus `0.0.4` text exposition format) with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Measured Audit (`python -B -m rt_data_platform.cli scd2-obs-audit`)**: On Apple Silicon (`arm64`, Python 3.13.2, DuckDB 1.5.2, `seed = 20261211`, `1,526.105 ms`), `182/182` events conserved exact 1:1 temporal enrichment across `6` SCD2 versions (`0` interval violations), pre-onboarding event isolated as `unknown`, late-arriving historical backfill matched `free` (`v1`), and point-in-time joins prevented `77` naive current-state tier mismatches and `$1,344.43` (`134,443` cents) of net revenue distortion. Live loopback `/diagnostics` served `25` requests at `p50 = 4.457 ms` / `p95 = 6.154 ms`, `/metrics` emitted `17` Prometheus series, and `/healthz` flagged `503 degraded` when `watermark_skew_ms = 110,000 ms` exceeded the `10,000 ms` threshold.
+
+## Tenant skew stress audit
+
+Run `PYTHONPATH=src python -B -m rt_data_platform.skew_benchmark --output /tmp/tenant-skew.json`.
+The seeded uniform and Zipf(1.5) fixtures each use 128 fixed tenant keys, eight
+partitions, 500-record batches and one SQL thread. Three alternating-order
+measured runs follow one warmup per scenario. Each fresh local pipeline verifies
+row/cents conservation, empty DLQ and zero final lag. Reports include per-partition
+loads, max/mean skew, raw timing samples and fixture hashes.
+See `reports/tenant_skew_stress.json` for the measured 3,000-event fixture.
+Timing includes validation, local produce and SQL drain, excluding construction,
+fixture generation, final SQL checks and cleanup. This single-caller in-memory
+log/embedded SQL audit does not measure real broker parallelism or production
+capacity; one seed/key mapping cannot establish a general causal throughput effect.
+Historical benchmarks have separate provenance and are preserved.

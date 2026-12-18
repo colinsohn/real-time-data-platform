@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "events_per_scenario": 3000,
+  "tenants": 128,
+  "partitions": 8,
+  "batch_size": 500,
+  "seed": 20261217,
+  "repeats": 3,
+  "warmups_per_scenario": 1,
+  "environment": {
+    "python": "3.12.16",
+    "machine": "x86_64",
+    "duckdb": "1.4.2",
+    "pyarrow": "21.0.0"
+  },
+  "scope": "Single caller, in-memory local partition log and DuckDB Arrow staging, one SQL thread. Time includes validation/produce/drain; excludes construction, fixture generation, final SQL checks and cleanup. No real broker, concurrent workers, throttling, network or production capacity claim. Tenant rank correlates with fixed keys; this is one seed, not a universal Zipf throughput effect.",
+  "scenarios": {
+    "uniform": {
+      "fixture_sha256": "1f78939f93d67a73ec91527eed0f378997a79da5c95b09017f4e40d6bfbb114f",
+      "samples": [
+        {
+          "partition_counts": [
+            334,
+            363,
+            334,
+            316,
+            600,
+            410,
+            313,
+            330
+          ],
+          "max_to_mean_partition_load": 1.6,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.08881934800001545,
+          "drain_seconds": 0.13692050499992092,
+          "total_seconds": 0.22573985299993637,
+          "events_per_second": 13289.633886670625
+        },
+        {
+          "partition_counts": [
+            334,
+            363,
+            334,
+            316,
+            600,
+            410,
+            313,
+            330
+          ],
+          "max_to_mean_partition_load": 1.6,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.09469796199994107,
+          "drain_seconds": 0.16456511299998056,
+          "total_seconds": 0.2592630749999216,
+          "events_per_second": 11571.258267305928
+        },
+        {
+          "partition_counts": [
+            334,
+            363,
+            334,
+            316,
+            600,
+            410,
+            313,
+            330
+          ],
+          "max_to_mean_partition_load": 1.6,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.08199932299999091,
+          "drain_seconds": 0.12615376999997352,
+          "total_seconds": 0.20815309299996443,
+          "events_per_second": 14412.468999442217
+        }
+      ],
+      "median_events_per_second": 13289.633886670625
+    },
+    "zipf_1_5": {
+      "fixture_sha256": "cfefd3dbeeb8b306dcf8f0be35e2cc1047b44e9a4fe038f413f75a63f0941f49",
+      "samples": [
+        {
+          "partition_counts": [
+            511,
+            97,
+            148,
+            101,
+            384,
+            244,
+            36,
+            1479
+          ],
+          "max_to_mean_partition_load": 3.944,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.10093246700000691,
+          "drain_seconds": 0.1488716139999724,
+          "total_seconds": 0.2498040809999793,
+          "events_per_second": 12009.411487557918
+        },
+        {
+          "partition_counts": [
+            511,
+            97,
+            148,
+            101,
+            384,
+            244,
+            36,
+            1479
+          ],
+          "max_to_mean_partition_load": 3.944,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.08969023400004517,
+          "drain_seconds": 0.13955174199998055,
+          "total_seconds": 0.22924197600002572,
+          "events_per_second": 13086.608536299056
+        },
+        {
+          "partition_counts": [
+            511,
+            97,
+            148,
+            101,
+            384,
+            244,
+            36,
+            1479
+          ],
+          "max_to_mean_partition_load": 3.944,
+          "rows": 3000,
+          "cents": 369000,
+          "final_lag": 0,
+          "batches": 6,
+          "produce_seconds": 0.08440395499997067,
+          "drain_seconds": 0.1384669589999703,
+          "total_seconds": 0.22287091399994097,
+          "events_per_second": 13460.706676156022
+        }
+      ],
+      "median_events_per_second": 13086.608536299056
+    }
+  }
+}
