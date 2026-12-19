@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "steps": [
+    {
+      "name": "pytest",
+      "returncode": 0,
+      "elapsed_seconds": 16.895568537999964,
+      "output_sha256": "5b822337029eead99afba046afab424c669360bc5667e2652702fd5e5bccfb31"
+    },
+    {
+      "name": "unittest",
+      "returncode": 0,
+      "elapsed_seconds": 16.489189080000017,
+      "output_sha256": "5dec07f16d073b96da2f4fe3d3b2cda985cc2a46e38f7845225a28792a6ca79f"
+    },
+    {
+      "name": "streaming_demo",
+      "returncode": 0,
+      "elapsed_seconds": 0.739309177999985,
+      "output_sha256": "341e4ea3341f05f15e9424b2e8fc944fa3a9acf73482742201b22789e6615455"
+    },
+    {
+      "name": "benchmark",
+      "returncode": 0,
+      "elapsed_seconds": 1.9244491150000158,
+      "output_sha256": "53c231b40975329b7113206886113a14096aee5bf73c11a5fd31d98b185ea5a1"
+    },
+    {
+      "name": "warehouse_atomicity",
+      "returncode": 0,
+      "elapsed_seconds": 0.7732996279999043,
+      "output_sha256": "d54fc75de8ba652aacb6005591546acc5c0670ddcaaa02b8050efa9f245b6cab"
+    },
+    {
+      "name": "offline_cost",
+      "returncode": 0,
+      "elapsed_seconds": 0.13570279199996094,
+      "output_sha256": "5d37cca77609a9efb1c93ee383c32b0fe371b2afce028798cf500aa4e6e218f0"
+    },
+    {
+      "name": "tenant_skew",
+      "returncode": 0,
+      "elapsed_seconds": 1.946310005999976,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "environment": {
+    "python": "3.12.16",
+    "duckdb": "1.4.2",
+    "pyarrow": "21.0.0"
+  },
+  "scope": "Local synthetic pipeline checks only; real broker gate is separate. Elapsed values measure verification, not serving capacity."
+}
