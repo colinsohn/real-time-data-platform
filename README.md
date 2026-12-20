@@ -361,3 +361,7 @@ fixture generation, final SQL checks and cleanup. This single-caller in-memory
 log/embedded SQL audit does not measure real broker parallelism or production
 capacity; one seed/key mapping cannot establish a general causal throughput effect.
 Historical benchmarks have separate provenance and are preserved.
+
+## Fresh-clone walkthrough
+
+See [WALKTHROUGH.md](WALKTHROUGH.md) for the single-command isolated verification and separate real-broker gate.
