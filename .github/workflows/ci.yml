@@ -74,6 +74,13 @@ jobs:
       - name: Verify local release walkthrough
         run: python -B scripts/verify_release.py --output /tmp/release-walkthrough.json
 
+      - name: Preserve same-run local verification receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/release-walkthrough.json
+          if-no-files-found: error
+
   broker-smoke:
     name: Real Redpanda broker, SQL rollback and restart replay
     runs-on: ubuntu-latest
@@ -94,9 +101,35 @@ jobs:
       - name: Preserve measured integration receipt
         uses: actions/upload-artifact@v4
         with:
-          name: real-broker-smoke-${{ github.run_id }}
+          name: real-broker-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/broker_smoke.json
           if-no-files-found: error
       - name: Remove only this run's disposable containers and volumes
         if: always()
         run: docker compose down --volumes --remove-orphans
+
+
+  release-evidence:
+    name: Same-revision technical release evidence (review still required)
+    needs: [verify, broker-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: local-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/evidence/local
+      - uses: actions/download-artifact@v4
+        with:
+          name: real-broker-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/evidence/broker
+      - name: Validate same-run source and conservation evidence
+        run: python -B scripts/release_acceptance.py --local /tmp/evidence/local/release-walkthrough.json --broker /tmp/evidence/broker/broker_smoke.json --expected-commit "${{ github.sha }}" --output /tmp/release-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: technical-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/release-evidence.json
+          if-no-files-found: error
