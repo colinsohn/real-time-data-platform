@@ -21,7 +21,7 @@ def main():
     # Exclusive creation avoids silently replacing a previous verification receipt.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x') as receipt:
-        report = {'schema_version': 1, 'status': 'failed', 'steps': [],
+        report = {'source_commit': os.environ.get('GITHUB_SHA') or None, 'schema_version': 1, 'status': 'failed', 'steps': [],
                   'environment': {'python': platform.python_version()},
                   'scope': 'Local synthetic pipeline checks only; real broker gate is separate. '
                            'Elapsed values measure verification, not serving capacity.'}

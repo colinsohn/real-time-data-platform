@@ -195,7 +195,7 @@ def run_audit(bootstrap, events=120):
                 q = json.loads(m.value)
                 require(m.key.decode() == f"{q['source_topic']}:{q['source_partition']}:{q['source_offset']}"
                         and q["error"]["reason_code"] == "MISSING_REQUIRED_FIELD", "DLQ provenance mismatch")
-            report = {"format_version": 1, "status": "passed", "audit": "real-broker-sql-restart-replay",
+            report = {"source_commit": os.environ.get("GITHUB_SHA") or None, "format_version": 1, "status": "passed", "audit": "real-broker-sql-restart-replay",
                       "environment": {"python": platform.python_version(), "kafka_python": kafka.__version__,
                                       "broker_api_version": list(consumer.config["api_version"]),
                                       "sql_engine": loader.engine_name, "sql_staging_backend": loader.staging_backend},

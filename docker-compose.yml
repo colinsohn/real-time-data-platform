@@ -25,6 +25,7 @@ services:
       dockerfile: Dockerfile.broker-smoke
     environment:
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      GITHUB_SHA: ${GITHUB_SHA:-}
     depends_on:
       redpanda:
         condition: service_healthy

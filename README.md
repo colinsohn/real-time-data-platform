@@ -365,3 +365,9 @@ Historical benchmarks have separate provenance and are preserved.
 ## Fresh-clone walkthrough
 
 See [WALKTHROUGH.md](WALKTHROUGH.md) for the single-command isolated verification and separate real-broker gate.
+
+## Final release evidence
+
+[RELEASE_ACCEPTANCE.md](RELEASE_ACCEPTANCE.md) explains the required same-revision
+local/real-broker evidence job and the separate independent-review/capacity gate.
+A technical pass does not authorize merge, deployment or slot release.
