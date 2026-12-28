@@ -11,6 +11,7 @@ import time
 import uuid
 import zlib
 
+from rt_data_platform.broker_fixture import fixture
 from rt_data_platform.contract import validate_raw_event
 from rt_data_platform.data_quality import DataQualityGate
 from rt_data_platform.kafka_log import KafkaRecord, partition_for_key
@@ -20,17 +21,6 @@ from rt_data_platform.warehouse import SQLWarehouseLoader
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
-
-
-def fixture(events):
-    if not 12 <= events <= 10000 or events % 3:
-        raise ValueError("events must be a multiple of three in [12, 10000]")
-    valid = [{"schema_version": "1.0", "event_id": f"broker-{i}",
-              "tenant_id": f"tenant-{i % 12}", "event_type": "payment_captured",
-              "event_ts": "2026-12-11T00:00:00Z", "session_id": "smoke",
-              "amount_cents": 123, "latency_ms": 1, "attributes": {"synthetic": True}}
-             for i in range(events)]
-    return valid + valid[:events // 10] + [{"tenant_id": f"invalid-{i}"} for i in range(3)]
 
 
 def normalize_message(message):
@@ -206,6 +196,7 @@ def run_audit(bootstrap, events=120):
                       "pre_commit_restart_redelivered": len(replay), "ledger_replay_already_committed": True,
                       "post_commit_restart_redelivered": 0, "dlq_records": len(quarantined),
                       "dlq_unique_source_records": len(identities),
+                      "dlq_delivery_multiplicities": sorted(identities.values()),
                       "input_sha256": hashlib.sha256(b"\n".join(json.dumps(p, sort_keys=True).encode() for p in payloads)).hexdigest(),
                       "elapsed_seconds": round(time.perf_counter() - started, 6),
                       "scope": "single disposable broker, one active consumer, orderly client restart at SQL-before-offset boundary; no concurrent rebalance, broker crash, replication, throughput or Kafka/SQL distributed atomicity claim; DLQ delivery is at-least-once"}

@@ -5,6 +5,10 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from rt_data_platform.broker_fixture import fixture_contract
 
 STEPS = ['pytest', 'unittest', 'streaming_demo', 'benchmark', 'warehouse_atomicity',
          'offline_cost', 'tenant_skew']
@@ -44,7 +48,10 @@ def validate(local, broker, expected_commit):
                 'post_commit_restart_redelivered', 'dlq_records', 'dlq_unique_source_records']:
         require(count(broker.get(key)), 'missing/invalid broker count: ' + key)
     n = broker['unique_valid_events']
-    require(n > 0 and broker['partitions'] == 3 and broker['invalid_inputs'] == 3, 'fixture scope mismatch')
+    require(12 <= n <= 10000 and n % 3 == 0 and broker['partitions'] == 3
+            and broker['invalid_inputs'] == 3, 'fixture scope mismatch')
+    expected = fixture_contract(n)
+    require(broker.get('input_sha256') == expected['input_sha256'], 'fixture input digest mismatch/missing')
     require(broker['duplicate_valid_inputs'] == n // 10, 'duplicate input count mismatch')
     total = n + n // 10 + 3
     require(broker['input_records'] == total and broker['unique_rows'] == n
@@ -53,15 +60,21 @@ def validate(local, broker, expected_commit):
             'rollback/replay evidence missing')
     require(broker['pre_commit_restart_redelivered'] == total
             and broker['post_commit_restart_redelivered'] == 0, 'restart replay mismatch')
-    require(broker['dlq_unique_source_records'] == 3 and broker['dlq_records'] >= 3, 'DLQ provenance mismatch')
+    require(broker['dlq_unique_source_records'] == 3 and broker['dlq_records'] == 6, 'DLQ provenance mismatch')
+    deliveries = broker.get('dlq_delivery_multiplicities')
+    require(isinstance(deliveries, list) and len(deliveries) == 3
+            and all(type(v) is int and v == 2 for v in deliveries), 'DLQ replay multiplicity mismatch/missing')
     offsets = broker.get('next_offsets')
     require(isinstance(offsets, dict) and len(offsets) == 3 and {str(k) for k in offsets} == {'0','1','2'}
-            and all(count(v) for v in offsets.values()) and sum(offsets.values()) == total, 'offset conservation mismatch')
+            and all(count(v) for v in offsets.values()) and offsets == expected['next_offsets'],
+            'per-partition fixture offset mismatch')
     env = broker.get('environment', {})
     require(isinstance(env, dict), 'invalid broker environment')
     require(env.get('sql_engine') == 'duckdb' and env.get('sql_staging_backend') == 'arrow', 'wrong SQL path')
     return {'schema_version':1, 'technical_status':'passed', 'source_commit':expected_commit,
             'local_gates':STEPS, 'broker_unique_rows':n, 'broker_amount_cents':123*n,
+            'broker_input_sha256':expected['input_sha256'], 'broker_next_offsets':expected['next_offsets'],
+            'broker_dlq_delivery_multiplicities':deliveries,
             'independent_review_required':True, 'release_authorized':False,
             'scope':'Receipt consistency checks in same-run CI, not signed provenance, independent review, '
                     'merge authorization or active-slot release. Single disposable broker only.'}
