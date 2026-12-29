@@ -27,7 +27,7 @@ class BrokerSmokeContractTests(unittest.TestCase):
         self.assertIsNone(record)
         self.assertEqual(error["source_offset"], 7)
         self.assertEqual(error["error"]["reason_code"], "MISSING_REQUIRED_FIELD")
-        for count in (0, 11, 13, 10002):
+        for count in (0, 11, 13, 10002, True, 12.0):
             with self.assertRaises(ValueError):
                 fixture(count)
 
