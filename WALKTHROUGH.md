@@ -49,3 +49,8 @@ and volumes. CI runs the broker gate separately. Passing local verification does
 not imply this gate passed, cloud deployment readiness, concurrent rebalance,
 broker-crash tolerance or replication guarantees. Final release audit and
 independent review remain separate acceptance gates.
+
+A cleanup failure after the last verification gate is still a failed walkthrough.
+Success is recorded only after temporary workspace cleanup completes. Such a
+failure retains all seven completed step results and identifies phase `cleanup`;
+it must not be interpreted as successful release verification.
