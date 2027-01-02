@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 SUPPORTED_SCHEMA_VERSION = "1.0"
@@ -283,19 +284,23 @@ def validate_raw_event(
         )
 
     amount_raw = obj.get("amount_cents", 0)
-    if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw < 0:
+    if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or not 0 <= amount_raw <= 2**63 - 1:
         return None, DeadLetterRecord(
             reason_code="INVALID_AMOUNT_CENTS",
-            error_detail="amount_cents must be a non-negative integer",
+            error_detail="amount_cents must be an integer in [0, 2^63-1]",
             raw_payload=raw_text,
             ingested_at_ms=now_ms,
         )
 
     latency_raw = obj.get("latency_ms", 0.0)
-    if isinstance(latency_raw, bool) or not isinstance(latency_raw, (int, float)) or float(latency_raw) < 0.0:
+    try:
+        latency = float(latency_raw) if type(latency_raw) in (int, float) else float("nan")
+    except OverflowError:
+        latency = float("nan")
+    if not math.isfinite(latency) or latency < 0.0:
         return None, DeadLetterRecord(
             reason_code="INVALID_LATENCY_MS",
-            error_detail="latency_ms must be a non-negative number",
+            error_detail="latency_ms must be a finite non-negative number",
             raw_payload=raw_text,
             ingested_at_ms=now_ms,
         )
@@ -329,7 +334,7 @@ def validate_raw_event(
             event_hour_utc=dt_utc.hour,
             session_id=obj["session_id"].strip(),
             amount_cents=int(amount_raw),
-            latency_ms=round(float(latency_raw), 3),
+            latency_ms=round(latency, 3),
             attributes_json=json.dumps(attrs_dict, sort_keys=True),
         ),
         None,

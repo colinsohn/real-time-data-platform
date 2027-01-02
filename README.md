@@ -371,3 +371,9 @@ See [WALKTHROUGH.md](WALKTHROUGH.md) for the single-command isolated verificatio
 [RELEASE_ACCEPTANCE.md](RELEASE_ACCEPTANCE.md) explains the required same-revision
 local/real-broker evidence job and the separate independent-review/capacity gate.
 A technical pass does not authorize merge, deployment or slot release.
+
+Numeric ingestion bounds: `amount_cents` must fit nonnegative signed int64
+(`[0, 2^63-1]`), and `latency_ms` must convert to a finite nonnegative float.
+NaN, infinity and overflowing numeric values are quarantined with the existing
+`INVALID_AMOUNT_CENTS` / `INVALID_LATENCY_MS` codes before typed SQL ingestion.
+Valid finite latency rounding and maximum int64 amounts remain supported.
