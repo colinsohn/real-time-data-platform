@@ -52,3 +52,29 @@ class ReleaseReceiptTests(unittest.TestCase):
                     self.assertEqual(data['failure']['timeout_seconds'], 180)
                 if isinstance(error, subprocess.CompletedProcess):
                     self.assertEqual(data['steps'][1]['returncode'], 7)
+
+    def test_cleanup_failure_after_all_gates_never_reports_passed(self):
+        spec = importlib.util.spec_from_file_location('cleanup_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            class CleanupFailure:
+                def __enter__(self):
+                    return tmp
+                def __exit__(self, *args):
+                    raise OSError('synthetic cleanup failure')
+            receipt = Path(tmp)/'receipt.json'
+            ok = subprocess.CompletedProcess([],0,stdout=b'gate passed')
+            with patch.object(sys,'argv',['verify','--output',str(receipt)]), \
+                 patch.object(module,'version',return_value='test'), \
+                 patch.object(module.tempfile,'TemporaryDirectory',return_value=CleanupFailure()), \
+                 patch.object(module.subprocess,'run',return_value=ok) as run:
+                with self.assertRaises(OSError):
+                    module.main()
+            data = json.loads(receipt.read_text())
+            self.assertEqual(run.call_count,7)
+            self.assertEqual(len(data['steps']),7)
+            self.assertTrue(all(s['returncode']==0 for s in data['steps']))
+            self.assertEqual(data['status'],'failed')
+            self.assertEqual(data['failure']['phase'],'cleanup')
+            self.assertEqual(data['failure']['error_type'],'OSError')

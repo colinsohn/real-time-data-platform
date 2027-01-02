@@ -57,8 +57,10 @@ def main():
                     if result.returncode:
                         print(result.stdout.decode(errors='replace'), file=sys.stderr)
                         raise RuntimeError('verification failed: ' + name)
-                report['status'] = 'passed'
+                phase = 'cleanup'
+            report['status'] = 'passed'
         except Exception as error:
+            report['status'] = 'failed'
             report['failure'] = {'phase': phase, 'error_type': type(error).__name__}
             if isinstance(error, subprocess.TimeoutExpired):
                 report['failure']['timeout_seconds'] = error.timeout
